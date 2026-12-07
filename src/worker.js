@@ -30,6 +30,8 @@
 //   POST /v1/access/ticket, GET/DELETE /v1/access                            parent: add, check or remove it
 //   POST /v1/apple/nonce, POST /v1/auth/apple {identity_token, nonce}   Sign in with Apple (from the apps)
 //   GET/POST/DELETE /v1/apple            signed in: check, link (with a fresh Apple token) or remove Sign in with Apple
+//   POST /v1/google/nonce, POST /v1/auth/google {id_token, nonce}   Sign in with Google (from the iPad and iPhone apps)
+//   GET/POST/DELETE /v1/google           signed in: check, link (with a fresh Google ID token) or remove Sign in with Google
 //   POST /v1/passkey/nonce, POST /v1/auth/passkey   sign in with a passkey (from the apps)
 //   POST /v1/passkey/options, GET/POST /v1/passkeys, DELETE /v1/passkeys/:id   signed in: add, list, remove passkeys
 //   POST /v1/registry                    api.oikosly.com only: a hub adds its Hub ID, name and date made
@@ -518,6 +520,123 @@ async function appleUnlink(env, me) {
   return json({ ok: true });
 }
 
+// ---------- Sign in with Google (in the iPad and iPhone apps) ----------
+// The apps open Google's own sign-in page (no Google code inside the app) with a one-time nonce from
+// POST /v1/google/nonce, and Google hands back an ID token (a JWT it signs). The app sends it here. The token is
+// checked against Google's published keys, and it must be made for one of Oikosly's Google clients (the iPad and
+// iPhone apps). Like Apple, a person first links their Google account in Settings while signed in; after that,
+// Sign in with Google signs them in on a new device. It only works while the family allows it ("google" in the
+// hub's allowed_methods). While Oikosly's Google sign-in is in Google's testing mode, only accounts Oikosly has
+// added as testers can use it.
+const GOOGLE_ISS = ["https://accounts.google.com", "accounts.google.com"];
+const GOOGLE_APPS = [
+  "995350945396-r4f89kdemv6douvu78es37qd9ubicc7u.apps.googleusercontent.com", // iPad (com.oikosly.app)
+  "995350945396-thh7rg4i22dkru158cfkjdstdggg0578.apps.googleusercontent.com", // iPhone (com.oikosly.app.phone)
+];
+let googleKeys = { at: 0, keys: [] };
+const GOOGLE_OFF = "Your family hasn't switched on Sign in with Google. A parent can turn it on in More, then Family and sign-in.";
+const GOOGLE_FAILED = "Sign in with Google didn't work. Try again.";
+
+function googleAudiences(env) {
+  const extra = String(env.GOOGLE_APP_CLIENT_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return [...GOOGLE_APPS, ...extra];
+}
+
+async function verifyGoogleToken(env, jwt, nonce) {
+  try {
+    const [h, p, s] = String(jwt || "").split(".");
+    if (!h || !p || !s) return null;
+    const head = JSON.parse(new TextDecoder().decode(b64urlBytes(h)));
+    const claims = JSON.parse(new TextDecoder().decode(b64urlBytes(p)));
+    if (head.alg !== "RS256") return null;
+    if (Date.now() - googleKeys.at > 3600e3 || !googleKeys.keys.some((k) => k.kid === head.kid)) {
+      const r = await fetch("https://www.googleapis.com/oauth2/v3/certs", { headers: { accept: "application/json" } });
+      googleKeys = { at: Date.now(), keys: (await r.json()).keys || [] };
+    }
+    const jwk = googleKeys.keys.find((k) => k.kid === head.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlBytes(s), new TextEncoder().encode(h + "." + p)))) return null;
+    if (!GOOGLE_ISS.includes(claims.iss)) return null;
+    const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!aud.some((a) => googleAudiences(env).includes(a))) return null;
+    if (!(Number(claims.exp) > Date.now() / 1000 - 60)) return null;
+    if (!nonce || claims.nonce !== nonce) return null;
+    if (!claims.sub) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+async function googleClaims(env, b) {
+  const nonce = String(b.nonce || "");
+  const claims = await verifyGoogleToken(env, b.id_token, nonce);
+  if (!claims) return null;
+  if (!(await flowTake(env, "google_nonce", nonce))) return null;
+  return claims;
+}
+
+// POST /v1/google/nonce: a one-time nonce for the next Sign in with Google.
+async function googleNonce(env, request) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "google:" + ip, 60, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  const nonce = newToken();
+  await flowPut(env, "google_nonce", nonce);
+  return json({ ok: true, nonce });
+}
+
+// POST /v1/auth/google {id_token, nonce}: signs in whoever linked this Google account.
+async function googleSignIn(env, request, hosted) {
+  const b = await body(request);
+  const claims = await googleClaims(env, b);
+  if (!claims) return err(401, "google_failed", { message: GOOGLE_FAILED });
+  const m = await env.DB.prepare(
+    "SELECT m.* FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'google' AND i.subject = ?1 AND m.status = 'active'"
+  )
+    .bind(String(claims.sub))
+    .first();
+  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
+  if (hh && !hh.allowed_methods.includes("google")) return err(403, "google_off", { message: GOOGLE_OFF });
+  if (!hh) {
+    return err(404, "google_not_linked", {
+      message: "This Google account isn't linked to anyone in a hub yet. Join with a code first, then link Google in Settings.",
+    });
+  }
+  const token = await startSession(env, m.id, request);
+  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+}
+
+// POST /v1/google {id_token, nonce}: links the signed-in person's Google account.
+async function googleLink(env, me, request) {
+  if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  if (!me.household.allowed_methods.includes("google")) return err(403, "google_off", { message: GOOGLE_OFF });
+  const b = await body(request);
+  const claims = await googleClaims(env, b);
+  if (!claims) return err(401, "google_failed", { message: GOOGLE_FAILED });
+  const sub = String(claims.sub);
+  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'google' AND subject = ?1").bind(sub).first();
+  if (taken && taken.member_id !== me.member.id) {
+    return err(409, "google_in_use", { message: "That Google account is already linked to someone else here." });
+  }
+  const email = claims.email && claims.email_verified !== false ? String(claims.email).slice(0, 200) : null;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM identities WHERE provider = 'google' AND member_id = ?1").bind(me.member.id),
+    env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'google', ?3, ?4)").bind(id("id"), me.member.id, sub, email),
+  ]);
+  return json({ ok: true, linked: true, email });
+}
+
+async function googleStatus(env, me) {
+  const r = await env.DB.prepare("SELECT email FROM identities WHERE provider = 'google' AND member_id = ?1").bind(me.member.id).first();
+  return json({ available: true, linked: !!r, email: r ? r.email : null });
+}
+
+async function googleUnlink(env, me) {
+  await env.DB.prepare("DELETE FROM identities WHERE provider = 'google' AND member_id = ?1").bind(me.member.id).run();
+  return json({ ok: true });
+}
+
 // ---------- Passkeys ----------
 // The iPad and iPhone apps make passkeys for oikosly.com (oikosly.com lists the apps under webcredentials), so a
 // person can sign in on a new device with Face ID or Touch ID instead of a join code. Every server checks them
@@ -973,9 +1092,9 @@ async function movedTo(env, request) {
 // Sign-in methods this server can actually offer.
 function availableMethods(env) {
   const m = ["code"];
-  if (env.GOOGLE_CLIENT_ID) m.push("google");
   if (env.MICROSOFT_CLIENT_ID) m.push("microsoft");
   m.push("apple"); // Sign in with Apple runs in the apps, so every server can check it
+  m.push("google"); // so does Sign in with Google (Oikosly's own Google clients)
   m.push("passkey"); // so do passkeys
   if (env.EMAIL_SENDER_READY) m.push("email");
   if (accessConf(env)) m.push("cloudflare_access");
@@ -2682,6 +2801,8 @@ export default {
       if (path === "/v1/access/exchange" && method === "POST") return accessExchange(env, request, hosted);
       if (path === "/v1/apple/nonce" && method === "POST") return appleNonce(env, request);
       if (path === "/v1/auth/apple" && method === "POST") return appleSignIn(env, request, hosted);
+      if (path === "/v1/google/nonce" && method === "POST") return googleNonce(env, request);
+      if (path === "/v1/auth/google" && method === "POST") return googleSignIn(env, request, hosted);
       if (path === "/v1/passkey/nonce" && method === "POST") return passkeyNonce(env, request);
       if (path === "/v1/auth/passkey" && method === "POST") return passkeySignIn(env, request, hosted);
       let mm = path.match(/^\/v1\/has-household\/([\w-]+)$/);
@@ -2725,6 +2846,9 @@ export default {
       if (path === "/v1/apple" && method === "GET") return appleStatus(env, me);
       if (path === "/v1/apple" && method === "POST") return appleLink(env, me, request);
       if (path === "/v1/apple" && method === "DELETE") return appleUnlink(env, me);
+      if (path === "/v1/google" && method === "GET") return googleStatus(env, me);
+      if (path === "/v1/google" && method === "POST") return googleLink(env, me, request);
+      if (path === "/v1/google" && method === "DELETE") return googleUnlink(env, me);
       if (path === "/v1/passkey/options" && method === "POST") return passkeyOptions(env, me);
       if (path === "/v1/passkeys" && method === "GET") return passkeyList(env, me);
       if (path === "/v1/passkeys" && method === "POST") return passkeyAdd(env, me, request);
