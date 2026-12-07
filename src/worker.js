@@ -30,6 +30,8 @@
 //   POST /v1/access/ticket, GET/DELETE /v1/access                            parent: add, check or remove it
 //   POST /v1/apple/nonce, POST /v1/auth/apple {identity_token, nonce}   Sign in with Apple (from the apps)
 //   GET/POST/DELETE /v1/apple            signed in: check, link (with a fresh Apple token) or remove Sign in with Apple
+//   POST /v1/passkey/nonce, POST /v1/auth/passkey   sign in with a passkey (from the apps)
+//   POST /v1/passkey/options, GET/POST /v1/passkeys, DELETE /v1/passkeys/:id   signed in: add, list, remove passkeys
 //   POST /v1/registry                    api.oikosly.com only: a hub adds its Hub ID, name and date made
 //   GET/POST /v1/calendars, PATCH/DELETE /v1/calendars/:id, POST /v1/calendars/:id/refresh
 //                                       calendar links (iCal/webcal): parents add, rename, set whose, remove or refresh.
@@ -516,6 +518,229 @@ async function appleUnlink(env, me) {
   return json({ ok: true });
 }
 
+// ---------- Passkeys ----------
+// The iPad and iPhone apps make passkeys for oikosly.com (oikosly.com lists the apps under webcredentials), so a
+// person can sign in on a new device with Face ID or Touch ID instead of a join code. Every server checks them
+// itself: the challenge, oikosly.com's hash in the authenticator data, and the P-256 signature. A passkey is kept as
+// an identities row: provider 'passkey', subject = its credential ID (base64url), email = its public key as
+// "p256:<x>.<y>" (base64url). Passkeys sync through iCloud Keychain, so the signature counter isn't checked.
+// They only work while the family allows them ("passkey" in the hub's allowed_methods, on for new hubs).
+const PASSKEY_RP = "oikosly.com";
+const PASSKEY_ORIGIN = "https://oikosly.com";
+const PASSKEY_MAX = 10;
+const PASSKEY_OFF = "Your family hasn't switched on passkeys. A parent can turn them on in More, then Family and sign-in.";
+const b64urlOf = (bytes) => {
+  let s = "";
+  for (const x of bytes) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+// A small CBOR reader: enough for an attestation object and a COSE key.
+function cborRead(bytes) {
+  let i = 0;
+  const need = (n) => {
+    if (n < 0 || i + n > bytes.length) throw new Error("cbor");
+  };
+  const len = (ai) => {
+    if (ai < 24) return ai;
+    if (ai === 24) { need(1); return bytes[i++]; }
+    if (ai === 25) { need(2); const v = (bytes[i] << 8) | bytes[i + 1]; i += 2; return v; }
+    if (ai === 26) { need(4); const v = bytes[i] * 16777216 + ((bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3]); i += 4; return v; }
+    throw new Error("cbor");
+  };
+  let depth = 0;
+  const item = () => {
+    need(1);
+    if (++depth > 16) throw new Error("cbor");
+    const b = bytes[i++], mt = b >> 5, ai = b & 31;
+    let v;
+    if (mt === 0) v = len(ai);
+    else if (mt === 1) v = -1 - len(ai);
+    else if (mt === 2) { const n = len(ai); need(n); v = bytes.slice(i, i + n); i += n; }
+    else if (mt === 3) { const n = len(ai); need(n); v = new TextDecoder().decode(bytes.slice(i, i + n)); i += n; }
+    else if (mt === 4) { const n = len(ai); if (n > 64) throw new Error("cbor"); v = []; for (let k = 0; k < n; k++) v.push(item()); }
+    else if (mt === 5) { const n = len(ai); if (n > 64) throw new Error("cbor"); v = new Map(); for (let k = 0; k < n; k++) { const key = item(); v.set(key, item()); } }
+    else if (mt === 7 && ai === 20) v = false;
+    else if (mt === 7 && ai === 21) v = true;
+    else if (mt === 7 && ai === 22) v = null;
+    else throw new Error("cbor");
+    depth--;
+    return v;
+  };
+  return item();
+}
+
+// Checks authenticator data: made for oikosly.com, with the person present and verified (Face ID, Touch ID or the
+// device passcode). With withKey, also reads the new passkey's ID and P-256 public key.
+async function passkeyAuthData(bytes, withKey) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 37) return null;
+  const rp = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PASSKEY_RP)));
+  if (!sameBytes(bytes.slice(0, 32), rp)) return null;
+  const flags = bytes[32];
+  if (!(flags & 1) || !(flags & 4)) return null;
+  if (!withKey) return { flags };
+  if (!(flags & 64) || bytes.length < 55) return null;
+  const n = (bytes[53] << 8) | bytes[54];
+  if (n < 16 || n > 1023 || bytes.length < 55 + n) return null;
+  const credId = bytes.slice(55, 55 + n);
+  let k;
+  try {
+    k = cborRead(bytes.slice(55 + n));
+  } catch {
+    return null;
+  }
+  if (!(k instanceof Map) || k.get(1) !== 2 || k.get(3) !== -7 || k.get(-1) !== 1) return null;
+  const x = k.get(-2), y = k.get(-3);
+  if (!(x instanceof Uint8Array) || x.length !== 32 || !(y instanceof Uint8Array) || y.length !== 32) return null;
+  return { flags, credId, x, y };
+}
+
+function passkeyClientData(b64, type, challenge) {
+  try {
+    const raw = b64urlBytes(b64);
+    const c = JSON.parse(new TextDecoder().decode(raw));
+    if (c.type !== type || !challenge || c.challenge !== challenge || c.origin !== PASSKEY_ORIGIN) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+// An ECDSA signature arrives DER-encoded; WebCrypto wants r and s side by side, 32 bytes each.
+function derToRawSig(d) {
+  try {
+    if (d[0] !== 0x30) return null;
+    let i = 2;
+    if (d[1] & 0x80) i = 2 + (d[1] & 0x7f);
+    const int = () => {
+      if (d[i++] !== 2) return null;
+      const n = d[i++];
+      let v = d.slice(i, i + n);
+      i += n;
+      while (v.length > 32 && v[0] === 0) v = v.slice(1);
+      if (v.length > 32 || v.length === 0) return null;
+      const o = new Uint8Array(32);
+      o.set(v, 32 - v.length);
+      return o;
+    };
+    const r = int(), s = int();
+    if (!r || !s) return null;
+    const out = new Uint8Array(64);
+    out.set(r);
+    out.set(s, 32);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function passkeyVerify(pub, authData, clientRaw, sigDer) {
+  const m = /^p256:([\w-]{43})\.([\w-]{43})$/.exec(String(pub || ""));
+  const sig = derToRawSig(sigDer);
+  if (!m || !sig) return false;
+  try {
+    const key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: m[1], y: m[2], ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientRaw));
+    const data = new Uint8Array(authData.length + 32);
+    data.set(authData);
+    data.set(hash, authData.length);
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, sig, data);
+  } catch {
+    return false;
+  }
+}
+
+// POST /v1/passkey/options: a challenge for making a passkey for the signed-in person.
+async function passkeyOptions(env, me) {
+  if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  if (!me.household.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
+  const challenge = newToken();
+  await flowPut(env, "pk_reg", challenge, me.member.id);
+  return json({ ok: true, challenge, rp_id: PASSKEY_RP, user_id: b64urlOf(new TextEncoder().encode(me.member.id)), user_name: me.member.name });
+}
+
+// POST /v1/passkeys {challenge, credential_id, client_data_json, attestation_object}: saves a new passkey.
+async function passkeyAdd(env, me, request) {
+  if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  if (!me.household.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
+  const b = await body(request);
+  const bad = () => err(400, "passkey_failed", { message: "The passkey couldn't be saved. Try again." });
+  const flow = await flowTake(env, "pk_reg", String(b.challenge || ""));
+  if (!flow || flow.member_id !== me.member.id) return bad();
+  if (!passkeyClientData(b.client_data_json, "webauthn.create", String(b.challenge))) return bad();
+  let att;
+  try {
+    att = cborRead(b64urlBytes(b.attestation_object));
+  } catch {
+    return bad();
+  }
+  const ad = att instanceof Map ? await passkeyAuthData(att.get("authData"), true) : null;
+  if (!ad) return bad();
+  const credId = b64urlOf(ad.credId);
+  if (b.credential_id && String(b.credential_id) !== credId) return bad();
+  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'passkey' AND subject = ?1").bind(credId).first();
+  if (taken && taken.member_id !== me.member.id) return bad();
+  const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM identities WHERE provider = 'passkey' AND member_id = ?1").bind(me.member.id).first();
+  if (!taken && n.n >= PASSKEY_MAX) return err(409, "too_many_passkeys", { message: "You have " + PASSKEY_MAX + " passkeys already. Remove one first." });
+  if (!taken) {
+    await env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'passkey', ?3, ?4)")
+      .bind(id("id"), me.member.id, credId, "p256:" + b64urlOf(ad.x) + "." + b64urlOf(ad.y))
+      .run();
+  }
+  return passkeyList(env, me);
+}
+
+async function passkeyList(env, me) {
+  const rows = (await env.DB.prepare("SELECT id, created_at FROM identities WHERE provider = 'passkey' AND member_id = ?1 ORDER BY created_at").bind(me.member.id).all()).results;
+  return json({ ok: true, available: true, passkeys: rows });
+}
+
+async function passkeyRemove(env, me, pid) {
+  await env.DB.prepare("DELETE FROM identities WHERE id = ?1 AND provider = 'passkey' AND member_id = ?2").bind(pid, me.member.id).run();
+  return passkeyList(env, me);
+}
+
+// POST /v1/passkey/nonce: a one-time challenge for the next passkey sign-in.
+async function passkeyNonce(env, request) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "passkey:" + ip, 60, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  const challenge = newToken();
+  await flowPut(env, "pk_auth", challenge);
+  return json({ ok: true, challenge, rp_id: PASSKEY_RP });
+}
+
+// POST /v1/auth/passkey {challenge, credential_id, client_data_json, authenticator_data, signature}: signs in.
+async function passkeySignIn(env, request, hosted) {
+  const b = await body(request);
+  const failed = () => err(401, "passkey_failed", { message: "That passkey didn't work. Try again, or join with a code." });
+  const challenge = String(b.challenge || "");
+  if (!(await flowTake(env, "pk_auth", challenge))) return failed();
+  const clientRaw = passkeyClientData(b.client_data_json, "webauthn.get", challenge);
+  if (!clientRaw) return failed();
+  let authData, sig;
+  try {
+    authData = b64urlBytes(b.authenticator_data);
+    sig = b64urlBytes(b.signature);
+  } catch {
+    return failed();
+  }
+  if (!(await passkeyAuthData(authData, false))) return failed();
+  const row = await env.DB.prepare(
+    "SELECT i.email AS pub, m.* FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'passkey' AND i.subject = ?1 AND m.status = 'active'"
+  )
+    .bind(String(b.credential_id || ""))
+    .first();
+  if (!row) return err(404, "passkey_not_found", { message: "This passkey isn't for anyone in this hub. Join with a code first, then add a passkey in Settings." });
+  if (!(await passkeyVerify(row.pub, authData, clientRaw, sig))) return failed();
+  const hh = await loadHousehold(env, row.household_id, hosted);
+  if (!hh) return failed();
+  if (!hh.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
+  const { pub, ...m } = row;
+  const token = await startSession(env, m.id, request);
+  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+}
+
 // ---------- iCloud: taking access away from removed people ----------
 // In iCloud the hub is shared with each family member's own Apple Account. Every request from the app says which
 // iCloud user the device is (x-oikosly-icloud-user, its CloudKit user record name), and the hub notes which person
@@ -751,6 +976,7 @@ function availableMethods(env) {
   if (env.GOOGLE_CLIENT_ID) m.push("google");
   if (env.MICROSOFT_CLIENT_ID) m.push("microsoft");
   m.push("apple"); // Sign in with Apple runs in the apps, so every server can check it
+  m.push("passkey"); // so do passkeys
   if (env.EMAIL_SENDER_READY) m.push("email");
   if (accessConf(env)) m.push("cloudflare_access");
   return m;
@@ -829,7 +1055,7 @@ async function createHousehold(env, request, hosted) {
   const mid = id("m");
   const expires = sc ? sqlTime(Date.now() + sc.days * DAY_MS) : null;
   const stmts = [
-    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\",\"apple\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
+    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\",\"apple\",\"passkey\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
     env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color) VALUES (?1, ?2, ?3, 'parent', 1, 'active', ?4)").bind(mid, hid, you, COLORS[0]),
   ];
   if (sc) stmts.push(...useCodeStmts(env, sc, hid, "start"));
@@ -880,7 +1106,7 @@ async function updateHousehold(env, me, request, hosted) {
     vals.push(String(b.tz).slice(0, 60));
   }
   if (b.allowed_methods !== undefined) {
-    const ok = ["code", "google", "microsoft", "apple", "email", "cloudflare_access"];
+    const ok = ["code", "google", "microsoft", "apple", "passkey", "email", "cloudflare_access"];
     const list = [...new Set((Array.isArray(b.allowed_methods) ? b.allowed_methods : []).filter((x) => ok.includes(x)))];
     if (!list.includes("code")) list.unshift("code"); // join codes always work, so kids can get in
     sets.push("allowed_methods = ?" + (vals.length + 1));
@@ -2456,6 +2682,8 @@ export default {
       if (path === "/v1/access/exchange" && method === "POST") return accessExchange(env, request, hosted);
       if (path === "/v1/apple/nonce" && method === "POST") return appleNonce(env, request);
       if (path === "/v1/auth/apple" && method === "POST") return appleSignIn(env, request, hosted);
+      if (path === "/v1/passkey/nonce" && method === "POST") return passkeyNonce(env, request);
+      if (path === "/v1/auth/passkey" && method === "POST") return passkeySignIn(env, request, hosted);
       let mm = path.match(/^\/v1\/has-household\/([\w-]+)$/);
       if (mm && method === "GET") {
         const r = await env.DB.prepare("SELECT id FROM households WHERE id = ?1").bind(mm[1]).first();
@@ -2497,6 +2725,11 @@ export default {
       if (path === "/v1/apple" && method === "GET") return appleStatus(env, me);
       if (path === "/v1/apple" && method === "POST") return appleLink(env, me, request);
       if (path === "/v1/apple" && method === "DELETE") return appleUnlink(env, me);
+      if (path === "/v1/passkey/options" && method === "POST") return passkeyOptions(env, me);
+      if (path === "/v1/passkeys" && method === "GET") return passkeyList(env, me);
+      if (path === "/v1/passkeys" && method === "POST") return passkeyAdd(env, me, request);
+      mm = path.match(/^\/v1\/passkeys\/([\w-]+)$/);
+      if (mm && method === "DELETE") return passkeyRemove(env, me, mm[1]);
       if (path === "/v1/recovery" && method === "POST") {
         if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
         return makeRecovery(env, me);
