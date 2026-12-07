@@ -1,0 +1,22 @@
+-- Oikosly hub server schema (v2). Used by api.oikosly.com and by every family's own server.
+CREATE TABLE IF NOT EXISTS households (id TEXT PRIMARY KEY, name TEXT NOT NULL, tz TEXT, allowed_methods TEXT NOT NULL DEFAULT '["code"]', created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT, expired_notice TEXT);
+CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('parent','kid')), is_owner INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','removed')), created_at TEXT NOT NULL DEFAULT (datetime('now')), color TEXT);
+CREATE INDEX IF NOT EXISTS members_household ON members(household_id);
+CREATE TABLE IF NOT EXISTS identities (id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, provider TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(provider, subject));
+CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, device TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), last_seen TEXT);
+CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id);
+CREATE TABLE IF NOT EXISTS join_codes (code TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK (role IN ('parent','kid')), name TEXT, needs_approval INTEGER NOT NULL DEFAULT 0, uses_left INTEGER NOT NULL DEFAULT 1, created_by TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), member_id TEXT);
+CREATE TABLE IF NOT EXISTS join_requests (id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, method TEXT NOT NULL, email TEXT, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied')), decided_by TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT);
+CREATE TABLE IF NOT EXISTS rate (key TEXT PRIMARY KEY, n INTEGER NOT NULL, window_start INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, title TEXT NOT NULL, start_utc TEXT NOT NULL, end_utc TEXT, all_day INTEGER NOT NULL DEFAULT 0, who TEXT NOT NULL DEFAULT '[]', location TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', is_private INTEGER NOT NULL DEFAULT 0, repeat_rule TEXT NOT NULL DEFAULT '', created_by TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE INDEX IF NOT EXISTS events_hh ON events(household_id, start_utc);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, title TEXT NOT NULL, who TEXT NOT NULL, repeat TEXT, done_day TEXT, streak INTEGER NOT NULL DEFAULT 0, due_day TEXT, created_day TEXT NOT NULL DEFAULT (date('now')));
+CREATE INDEX IF NOT EXISTS tasks_hh ON tasks(household_id);
+CREATE TABLE IF NOT EXISTS meals (household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, day TEXT NOT NULL, meal TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', PRIMARY KEY (household_id, day, meal));
+CREATE TABLE IF NOT EXISTS server_codes (code TEXT PRIMARY KEY, days INTEGER NOT NULL DEFAULT 30, uses_left INTEGER NOT NULL DEFAULT 1, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT);
+CREATE TABLE IF NOT EXISTS server_code_uses (id TEXT PRIMARY KEY, code TEXT NOT NULL, household_id TEXT, kind TEXT NOT NULL, days INTEGER NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS moved (token_hash TEXT PRIMARY KEY, moved_to TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS admin_links (token_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS export_links (token_hash TEXT PRIMARY KEY, household_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS households_expires ON households(expires_at);
