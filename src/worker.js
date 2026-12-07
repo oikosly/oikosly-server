@@ -26,6 +26,9 @@
 //   POST /v1/join, GET /v1/join/status, GET /v1/requests, POST /v1/requests/:id, POST /v1/signout
 //   POST /v1/recovery                   parent: make a new recovery code for yourself (replaces the old one)
 //   GET  /v1/signout/check              before signing out: is this the last parent signed in anywhere?
+//   GET  /v1/access/start, /v1/access/callback, POST /v1/access/exchange   Cloudflare Access sign-in (own servers)
+//   POST /v1/access/ticket, GET/DELETE /v1/access                            parent: add, check or remove it
+//   POST /v1/registry                    api.oikosly.com only: a hub adds its Hub ID, name and date made
 //
 // Recovery codes: 16 letters and numbers (shown as XXXX-XXXX-XXXX-XXXX). The organizer gets one when the hub
 // is made, and any parent can make a new one. Typed where a join code goes, it signs that parent back in on
@@ -205,6 +208,305 @@ async function signoutCheck(env, me) {
   return json({ last_parent: (r?.n || 0) === 0, has_recovery: await hasRecovery(env, me.member.id) });
 }
 
+// ---------- Cloudflare Access sign-in (a family's own server) ----------
+// A family that runs its own hub can let Cloudflare Access (free for up to 50 people) sign parents in:
+// with a code Cloudflare emails them, or with a passkey (Face ID, Touch ID). The kit's access.mjs makes an
+// "Access for SaaS" OIDC app in the family's own Cloudflare account and sets ACCESS_TEAM (the team domain,
+// like smiths.cloudflareaccess.com), ACCESS_CLIENT_ID and ACCESS_CLIENT_SECRET on this Worker.
+// The app opens /v1/access/start in a secure browser sheet, and the sheet ends at oikosly://access?code=...
+// (or ?linked=1, or ?error=...). Tickets, states and codes each work once, for 5 minutes, and only a
+// SHA-256 of each is stored.
+
+const ACCESS_RETURN = "oikosly://access";
+const ACCESS_TTL = 300;
+
+function accessConf(env) {
+  const team = String(env.ACCESS_TEAM || "").trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+  if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(team) || !env.ACCESS_CLIENT_ID || !env.ACCESS_CLIENT_SECRET) return null;
+  const clientId = String(env.ACCESS_CLIENT_ID).trim();
+  const base = `https://${team}/cdn-cgi/access/sso/oidc/${encodeURIComponent(clientId)}`;
+  return { team, clientId, secret: String(env.ACCESS_CLIENT_SECRET).trim(), base };
+}
+
+let accessReady = false;
+async function ensureAccess(env) {
+  if (accessReady) return;
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS access_flows (key_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, member_id TEXT, nonce TEXT, created_at INTEGER NOT NULL)"
+  ).run();
+  accessReady = true;
+}
+
+async function flowPut(env, kind, key, memberId = null, nonce = null) {
+  await ensureAccess(env);
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM access_flows WHERE created_at < ?1").bind(now - ACCESS_TTL),
+    env.DB.prepare("INSERT INTO access_flows(key_hash, kind, member_id, nonce, created_at) VALUES (?1, ?2, ?3, ?4, ?5)").bind(
+      await sha(kind + ":" + key),
+      kind,
+      memberId,
+      nonce,
+      now
+    ),
+  ]);
+}
+
+// Uses up a ticket, state or code. Returns its row, or null when it's unknown, used, or older than 5 minutes.
+async function flowTake(env, kind, key) {
+  if (!key) return null;
+  await ensureAccess(env);
+  const row = await env.DB.prepare("DELETE FROM access_flows WHERE key_hash = ?1 AND kind = ?2 RETURNING member_id, nonce, created_at")
+    .bind(await sha(kind + ":" + key), kind)
+    .first();
+  if (!row || row.created_at < Math.floor(Date.now() / 1000) - ACCESS_TTL) return null;
+  return row;
+}
+
+const toApp = (params) =>
+  new Response(null, {
+    status: 302,
+    headers: { location: ACCESS_RETURN + "?" + new URLSearchParams(params), "cache-control": "no-store", "referrer-policy": "no-referrer" },
+  });
+
+const b64urlBytes = (s) =>
+  Uint8Array.from(atob(String(s).replace(/-/g, "+").replace(/_/g, "/") + "===".slice((String(s).length + 3) % 4)), (ch) => ch.charCodeAt(0));
+
+let accessKeys = { at: 0, url: "", keys: [] };
+// Checks the ID token Access returned: its signature (Access's published keys), who it's for, and that it's fresh.
+async function verifyIdToken(c, jwt, nonce) {
+  try {
+    const [h, p, s] = String(jwt || "").split(".");
+    const head = JSON.parse(new TextDecoder().decode(b64urlBytes(h)));
+    const claims = JSON.parse(new TextDecoder().decode(b64urlBytes(p)));
+    if (head.alg !== "RS256") return null;
+    const url = c.base + "/jwks";
+    if (accessKeys.url !== url || Date.now() - accessKeys.at > 3600e3 || !accessKeys.keys.some((k) => k.kid === head.kid)) {
+      const r = await fetch(url, { headers: { accept: "application/json" } });
+      accessKeys = { at: Date.now(), url, keys: (await r.json()).keys || [] };
+    }
+    const jwk = accessKeys.keys.find((k) => k.kid === head.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlBytes(s), new TextEncoder().encode(h + "." + p)))) return null;
+    const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!aud.includes(c.clientId)) return null;
+    if (claims.iss && !String(claims.iss).startsWith("https://" + c.team)) return null;
+    if (!(Number(claims.exp) > Date.now() / 1000 - 60)) return null;
+    if (claims.nonce !== undefined && claims.nonce !== nonce) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+// GET /v1/access/start?mode=signin, or ?mode=link&ticket=T for a signed-in parent adding Access sign-in.
+async function accessStart(env, request, url) {
+  const c = accessConf(env);
+  if (!c) return toApp({ error: "not_set_up" });
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "access:" + ip, 30, 3600)) return toApp({ error: "too_many" });
+  let memberId = null;
+  if (url.searchParams.get("mode") === "link") {
+    const t = await flowTake(env, "ticket", url.searchParams.get("ticket") || "");
+    if (!t) return toApp({ error: "expired" });
+    memberId = t.member_id;
+  }
+  const state = newToken();
+  const nonce = newToken();
+  await flowPut(env, "state", state, memberId, nonce);
+  const q = new URLSearchParams({ client_id: c.clientId, response_type: "code", scope: "openid email profile", redirect_uri: url.origin + "/v1/access/callback", state, nonce });
+  return new Response(null, { status: 302, headers: { location: c.base + "/authorization?" + q, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+}
+
+// GET /v1/access/callback: Access sends the person back here after they sign in.
+async function accessCallback(env, url) {
+  const c = accessConf(env);
+  if (!c) return toApp({ error: "not_set_up" });
+  const st = await flowTake(env, "state", url.searchParams.get("state") || "");
+  if (!st) return toApp({ error: "expired" });
+  const code = url.searchParams.get("code") || "";
+  if (!code || url.searchParams.get("error")) return toApp({ error: "cancelled" });
+  let tok = null;
+  try {
+    const r = await fetch(c.base + "/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: url.origin + "/v1/access/callback", client_id: c.clientId, client_secret: c.secret }),
+    });
+    if (r.ok) tok = await r.json();
+  } catch {}
+  const claims = tok ? await verifyIdToken(c, tok.id_token, st.nonce) : null;
+  const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : "";
+  if (!email) return toApp({ error: "access_failed" });
+
+  if (st.member_id) {
+    // Adding Access sign-in for a parent who started this from the app.
+    const m = await env.DB.prepare("SELECT id FROM members WHERE id = ?1 AND status = 'active' AND role = 'parent'").bind(st.member_id).first();
+    if (!m) return toApp({ error: "expired" });
+    const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'cloudflare_access' AND subject = ?1").bind(email).first();
+    if (taken && taken.member_id !== m.id) return toApp({ error: "email_in_use" });
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM identities WHERE provider = 'cloudflare_access' AND member_id = ?1").bind(m.id),
+      env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'cloudflare_access', ?3, ?3)").bind(id("id"), m.id, email),
+    ]);
+    return toApp({ linked: "1" });
+  }
+
+  const row = await env.DB.prepare(
+    "SELECT m.id FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'cloudflare_access' AND i.subject = ?1 AND m.status = 'active'"
+  )
+    .bind(email)
+    .first();
+  if (!row) return toApp({ error: "not_linked" });
+  const pickup = newToken();
+  await flowPut(env, "pickup", pickup, row.id);
+  return toApp({ code: pickup });
+}
+
+// POST /v1/access/exchange {code}: the app swaps the one-time code for a session on this device.
+async function accessExchange(env, request, hosted) {
+  const b = await body(request);
+  const f = await flowTake(env, "pickup", String(b.code || ""));
+  const m = f ? await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND status = 'active'").bind(f.member_id).first() : null;
+  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
+  if (!hh) return err(404, "code_not_found", { message: "That sign-in took too long. Try again." });
+  const token = await startSession(env, m.id, request);
+  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+}
+
+// POST /v1/access/ticket: a parent gets a one-time ticket to add Access sign-in for themselves.
+async function accessTicket(env, me) {
+  if (!accessConf(env)) return err(404, "not_set_up", { message: "Cloudflare Access isn't set up on this hub's server yet." });
+  if (me.member.role !== "parent") return err(403, "parents_only", { message: "Only parents can sign in with Cloudflare Access." });
+  const ticket = newToken();
+  await flowPut(env, "ticket", ticket, me.member.id);
+  return json({ ok: true, ticket });
+}
+
+async function accessStatus(env, me) {
+  const r = await env.DB.prepare("SELECT email FROM identities WHERE provider = 'cloudflare_access' AND member_id = ?1").bind(me.member.id).first();
+  return json({ available: !!accessConf(env), email: r ? r.email : null });
+}
+
+async function accessUnlink(env, me) {
+  await env.DB.prepare("DELETE FROM identities WHERE provider = 'cloudflare_access' AND member_id = ?1").bind(me.member.id).run();
+  return json({ ok: true });
+}
+
+// ---------- Hub IDs and the hub registry ----------
+// Every hub gets a short ID like OIK-7K3P-Q9XD when it's made. It stays the same when the hub moves
+// (test server, the family's own Cloudflare, iCloud) or is exported and imported, so Oikosly can tell hubs apart.
+// Each hub tells the Oikosly registry on api.oikosly.com only its ID, its name and the date it was made.
+const HUB_CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"; // no 0, 1, I, L, O or U, so it reads aloud cleanly
+const REGISTRY_URL = "https://api.oikosly.com/v1/registry";
+
+function newHubCode() {
+  let out = "";
+  while (out.length < 8) {
+    for (const b of crypto.getRandomValues(new Uint8Array(16))) {
+      if (b < 240 && out.length < 8) out += HUB_CODE_CHARS[b % 30];
+    }
+  }
+  return "OIK-" + out.slice(0, 4) + "-" + out.slice(4);
+}
+
+function cleanHubCode(raw) {
+  let c = String(raw || "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+  if (c.startsWith("OIK")) c = c.slice(3);
+  if (c.length !== 8 || [...c].some((ch) => !HUB_CODE_CHARS.includes(ch))) return null;
+  return "OIK-" + c.slice(0, 4) + "-" + c.slice(4);
+}
+
+let hubCodesReady = false;
+async function ensureHubCodes(env, hosted) {
+  if (hubCodesReady) return;
+  const cols = (await env.DB.prepare("PRAGMA table_info(households)").all()).results.map((r) => r.name);
+  if (!cols.includes("hub_code")) await env.DB.prepare("ALTER TABLE households ADD COLUMN hub_code TEXT").run();
+  if (!cols.includes("registered")) await env.DB.prepare("ALTER TABLE households ADD COLUMN registered INTEGER NOT NULL DEFAULT 0").run();
+  await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS households_hub_code ON households(hub_code)").run();
+  if (hosted) {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS hub_registry (
+         hub_code TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, storage TEXT NOT NULL DEFAULT '',
+         first_seen TEXT NOT NULL DEFAULT (datetime('now')), last_seen TEXT NOT NULL DEFAULT (datetime('now')))`
+    ).run();
+  }
+  hubCodesReady = true;
+}
+
+// Gives a hub made before Hub IDs existed its ID. Returns the hub's ID.
+async function hubCodeFor(env, hid) {
+  const r = await env.DB.prepare("SELECT hub_code FROM households WHERE id = ?1").bind(hid).first();
+  if (!r) return "";
+  if (r.hub_code) return r.hub_code;
+  for (let i = 0; i < 5; i++) {
+    const code = newHubCode();
+    try {
+      await env.DB.prepare("UPDATE households SET hub_code = ?1 WHERE id = ?2 AND hub_code IS NULL").bind(code, hid).run();
+      const again = await env.DB.prepare("SELECT hub_code FROM households WHERE id = ?1").bind(hid).first();
+      if (again && again.hub_code) return again.hub_code;
+    } catch {}
+  }
+  return "";
+}
+
+// Test server hubs go straight into the registry.
+async function registerHere(env, hid, storage) {
+  const code = await hubCodeFor(env, hid);
+  const h = await env.DB.prepare("SELECT name, created_at FROM households WHERE id = ?1").bind(hid).first();
+  if (!code || !h) return;
+  await env.DB.prepare(
+    `INSERT INTO hub_registry(hub_code, name, created_at, storage) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(hub_code) DO UPDATE SET name = excluded.name, storage = excluded.storage, last_seen = datetime('now')`
+  )
+    .bind(code, h.name, h.created_at || sqlTime(Date.now()), storage)
+    .run();
+  await env.DB.prepare("UPDATE households SET registered = 1 WHERE id = ?1").bind(hid).run();
+}
+
+// A hub on a family's own server tells the Oikosly registry its ID, name and the date it was made. Nothing else.
+async function reportHub(env, hid) {
+  const code = await hubCodeFor(env, hid);
+  const h = await env.DB.prepare("SELECT name, created_at FROM households WHERE id = ?1").bind(hid).first();
+  if (!code || !h) return false;
+  try {
+    const r = await fetch(REGISTRY_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hub_code: code, name: h.name, created_at: isoOut(h.created_at), storage: "own" }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) return false;
+    await env.DB.prepare("UPDATE households SET registered = 1 WHERE id = ?1").bind(hid).run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// POST /v1/registry {hub_code, name, created_at, storage} (api.oikosly.com only): a hub on a family's own
+// server or in iCloud adds itself to the list. Only these three facts are kept.
+async function registryAdd(env, request) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "registry:" + ip, 20, 3600)) return err(429, "too_many");
+  const b = await body(request);
+  const code = cleanHubCode(b.hub_code);
+  const name = cleanName(b.name);
+  if (!code) return err(400, "bad_hub_code");
+  if (!name) return err(400, "name_needed");
+  const ms = Date.parse(String(b.created_at || ""));
+  const created = Number.isFinite(ms) && ms > Date.UTC(2026, 0, 1) && ms < Date.now() + DAY_MS ? sqlTime(ms) : sqlTime(Date.now());
+  const storage = b.storage === "icloud" ? "icloud" : "own";
+  await env.DB.prepare(
+    `INSERT INTO hub_registry(hub_code, name, created_at, storage) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(hub_code) DO UPDATE SET name = excluded.name, storage = excluded.storage, last_seen = datetime('now')`
+  )
+    .bind(code, name, created, storage)
+    .run();
+  return json({ ok: true });
+}
+
 async function startSession(env, memberId, request) {
   const token = newToken();
   await env.DB.prepare("INSERT INTO sessions(token_hash, member_id, device, last_seen) VALUES (?1, ?2, ?3, datetime('now'))")
@@ -228,6 +530,7 @@ function hhOut(row, hosted) {
   const ms = parseSql(exp);
   const out = {
     id: row.id,
+    hub_code: row.hub_code || "",
     name: row.name,
     tz: row.tz || "",
     allowed_methods: parseList(row.allowed_methods),
@@ -244,7 +547,8 @@ function hhOut(row, hosted) {
 }
 
 async function loadHousehold(env, hid, hosted) {
-  const hh = await env.DB.prepare("SELECT id, name, tz, allowed_methods, expires_at FROM households WHERE id = ?1").bind(hid).first();
+  const hh = await env.DB.prepare("SELECT id, hub_code, name, tz, allowed_methods, expires_at FROM households WHERE id = ?1").bind(hid).first();
+  if (hh && !hh.hub_code) hh.hub_code = await hubCodeFor(env, hid);
   return hh ? hhOut(hh, hosted) : null;
 }
 
@@ -255,7 +559,8 @@ async function whoami(env, request, hosted) {
   const h = await sha(t);
   const row = await env.DB.prepare(
     `SELECT m.id, m.household_id, m.name, m.role, m.is_owner, m.status, m.color,
-            hh.name AS hh_name, hh.tz AS hh_tz, hh.allowed_methods AS hh_methods, hh.expires_at AS hh_expires
+            hh.name AS hh_name, hh.tz AS hh_tz, hh.allowed_methods AS hh_methods, hh.expires_at AS hh_expires,
+            hh.hub_code AS hh_code, hh.registered AS hh_registered
        FROM sessions s JOIN members m ON m.id = s.member_id JOIN households hh ON hh.id = m.household_id
       WHERE s.token_hash = ?1`
   )
@@ -266,7 +571,11 @@ async function whoami(env, request, hosted) {
   return {
     tokenHash: h,
     member: { id: row.id, name: row.name, role: row.role, is_owner: !!row.is_owner, status: row.status, color: row.color || "" },
-    household: hhOut({ id: row.household_id, name: row.hh_name, tz: row.hh_tz, allowed_methods: row.hh_methods, expires_at: row.hh_expires }, hosted),
+    household: hhOut(
+      { id: row.household_id, hub_code: row.hh_code || (await hubCodeFor(env, row.household_id)), name: row.hh_name, tz: row.hh_tz, allowed_methods: row.hh_methods, expires_at: row.hh_expires },
+      hosted
+    ),
+    registered: !!row.hh_registered,
   };
 }
 
@@ -285,6 +594,7 @@ function availableMethods(env) {
   if (env.MICROSOFT_CLIENT_ID) m.push("microsoft");
   if (env.APPLE_SERVICES_ID) m.push("apple");
   if (env.EMAIL_SENDER_READY) m.push("email");
+  if (accessConf(env)) m.push("cloudflare_access");
   return m;
 }
 
@@ -358,13 +668,15 @@ async function createHousehold(env, request, hosted) {
   const mid = id("m");
   const expires = sc ? sqlTime(Date.now() + sc.days * DAY_MS) : null;
   const stmts = [
-    env.DB.prepare("INSERT INTO households(id, name, tz, allowed_methods, expires_at) VALUES (?1, ?2, ?3, '[\"code\"]', ?4)").bind(hid, hhName, tz, expires),
+    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
     env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color) VALUES (?1, ?2, ?3, 'parent', 1, 'active', ?4)").bind(mid, hid, you, COLORS[0]),
   ];
   if (sc) stmts.push(...useCodeStmts(env, sc, hid, "start"));
   await env.DB.batch(stmts);
   const token = await startSession(env, mid, request);
   const recoveryCode = await newRecoveryCode(env, mid);
+  if (hosted) await registerHere(env, hid, "test");
+  else await reportHub(env, hid);
   return json({
     ok: true,
     token,
@@ -407,7 +719,7 @@ async function updateHousehold(env, me, request, hosted) {
     vals.push(String(b.tz).slice(0, 60));
   }
   if (b.allowed_methods !== undefined) {
-    const ok = ["code", "google", "microsoft", "apple", "email"];
+    const ok = ["code", "google", "microsoft", "apple", "email", "cloudflare_access"];
     const list = [...new Set((Array.isArray(b.allowed_methods) ? b.allowed_methods : []).filter((x) => ok.includes(x)))];
     if (!list.includes("code")) list.unshift("code"); // join codes always work, so kids can get in
     sets.push("allowed_methods = ?" + (vals.length + 1));
@@ -632,7 +944,7 @@ const HUB_TABLES = {
   meals: { by: "household" },
 };
 const COLUMNS = {
-  households: ["id", "name", "tz", "allowed_methods", "created_at"],
+  households: ["id", "hub_code", "name", "tz", "allowed_methods", "created_at"],
   members: ["id", "household_id", "name", "role", "is_owner", "status", "created_at", "color"],
   identities: ["id", "member_id", "provider", "subject", "email", "created_at"],
   sessions: ["token_hash", "member_id", "device", "created_at", "last_seen"],
@@ -694,7 +1006,8 @@ async function importHub(env, request, hosted) {
     const ph = cols.map((_, i) => "?" + (i + 1)).join(", ");
     stmts.push(env.DB.prepare(`INSERT INTO ${t}(${cols.join(", ")}) VALUES (${ph})`).bind(...cols.map((c) => row[c])));
   };
-  ins("households", d.household);
+  const hhRow = { ...d.household, hub_code: cleanHubCode(d.household.hub_code) || newHubCode() };
+  ins("households", hhRow);
   for (const t of Object.keys(HUB_TABLES)) {
     for (const row of d[t] || []) {
       if (HUB_TABLES[t].by === "household" && row.household_id !== hid) continue;
@@ -708,6 +1021,7 @@ async function importHub(env, request, hosted) {
     await deleteHubRows(env, hid);
     return err(400, "import_failed", { message: "The hub couldn't be moved in. Nothing was changed on the old server." });
   }
+  await reportHub(env, hid);
   return json({ ok: true, household: await loadHousehold(env, hid, false), members: memberIds.size });
 }
 
@@ -1063,7 +1377,7 @@ async function adminLogout(env, request) {
 async function adminOverview(env) {
   const hubs = (
     await env.DB.prepare(
-      `SELECT h.id, h.name, h.created_at, h.expires_at, h.expired_notice,
+      `SELECT h.id, h.hub_code, h.name, h.created_at, h.expires_at, h.expired_notice,
               (SELECT MAX(s.last_seen) FROM sessions s JOIN members m ON m.id = s.member_id WHERE m.household_id = h.id) AS last_seen
          FROM households h ORDER BY (h.expires_at IS NULL), h.expires_at`
     ).all()
@@ -1075,6 +1389,11 @@ async function adminOverview(env) {
       "SELECT u.code, u.household_id, u.kind, u.days, u.at, h.name AS hub FROM server_code_uses u LEFT JOIN households h ON h.id = u.household_id ORDER BY u.at DESC LIMIT 500"
     ).all()
   ).results;
+  for (const h of hubs) if (!h.hub_code) h.hub_code = await hubCodeFor(env, h.id);
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO hub_registry(hub_code, name, created_at, storage) SELECT hub_code, name, created_at, 'test' FROM households WHERE hub_code IS NOT NULL"
+  ).run();
+  const registry = (await env.DB.prepare("SELECT hub_code, name, created_at, storage, last_seen FROM hub_registry ORDER BY created_at DESC LIMIT 2000").all()).results;
   const byHub = {};
   for (const m of members) (byHub[m.household_id] ||= []).push({ name: m.name, role: m.role, organizer: !!m.is_owner, waiting: m.status === "pending" });
   const now = Date.now();
@@ -1085,6 +1404,7 @@ async function adminOverview(env) {
       const ms = parseSql(h.expires_at);
       return {
         id: h.id,
+        hub_code: h.hub_code || "",
         name: h.name,
         created_at: isoOut(h.created_at),
         expires_at: isoOut(h.expires_at),
@@ -1095,6 +1415,7 @@ async function adminOverview(env) {
         people: byHub[h.id] || [],
       };
     }),
+    registry: registry.map((r) => ({ hub_code: r.hub_code, name: r.name, created_at: isoOut(r.created_at), storage: r.storage, last_seen: isoOut(r.last_seen) })),
     codes: codes.map((c) => ({
       code: fmtCode(c.code),
       days: c.days,
@@ -1204,7 +1525,9 @@ const ADMIN_SIGNED_IN = `<div class="row" style="justify-content:space-between">
 <label>Uses <input id="uses" type="number" min="1" max="100" value="1" style="width:70px"></label>
 <input id="note" placeholder="Who it's for (only you see this)" style="flex:1;min-width:200px"><button id="make">Make code</button></div>
 <div id="newcode"></div>
-<h2>Hubs</h2><div id="hubs"></div>
+<h2>Hubs on the test server</h2><div id="hubs"></div>
+<h2>Every hub</h2><div class="card"><div class="row" style="margin-bottom:8px"><input id="rq" placeholder="Find a Hub ID or name" style="flex:1;min-width:200px"></div>
+<table><thead><tr><th>Hub ID</th><th>Name</th><th>Made</th><th>Lives on</th></tr></thead><tbody id="reg"></tbody></table></div>
 <h2>Codes</h2><div class="card"><table><thead><tr><th>Code</th><th>Adds</th><th>Uses left</th><th>For</th><th>Used by</th><th></th></tr></thead><tbody id="codes"></tbody></table></div>
 <script>
 const H={'x-oikosly-admin':'1','content-type':'application/json'};
@@ -1213,11 +1536,15 @@ const d=s=>s?new Date(s).toLocaleDateString(undefined,{month:'short',day:'numeri
 let HUBS={};
 async function api(p,o={}){const r=await fetch(p,{...o,headers:H});const j=await r.json().catch(()=>({}));if(r.status===401){location.reload()}if(!r.ok)throw new Error(j.message||j.error||'Error');return j}
 function hubCard(h){const st=h.expires_at==null?'<span class="pill">no expiry</span>':h.expired?'<span class="pill bad">ran out '+d(h.expires_at)+'</span>':'<span class="pill'+(h.days_left<=7?' soon':'')+'">'+h.days_left+' days left · ends '+d(h.expires_at)+'</span>';
-return '<div class="card"><div class="row" style="justify-content:space-between"><div><b>'+e(h.name)+'</b> '+st+'</div><div class="muted">started '+d(h.created_at)+(h.last_seen?' · last used '+d(h.last_seen):'')+'</div></div>'+
+return '<div class="card"><div class="row" style="justify-content:space-between"><div><b>'+e(h.name)+'</b> <code>'+e(h.hub_code)+'</code> '+st+'</div><div class="muted">started '+d(h.created_at)+(h.last_seen?' · last used '+d(h.last_seen):'')+'</div></div>'+
 '<div style="margin:6px 0">'+(h.people.map(p=>e(p.name)+' <span class="muted">('+(p.organizer?'organizer':p.role)+(p.waiting?', waiting':'')+')</span>').join(' · ')||'<span class="muted">no one</span>')+'</div>'+
 '<div class="row"><button class="ghost" data-a="ext30" data-id="'+e(h.id)+'">Add 30 days</button><button class="ghost" data-a="ext90" data-id="'+e(h.id)+'">Add 90 days</button>'+
 '<button class="ghost" data-a="dl" data-id="'+e(h.id)+'">Make download link</button><button class="danger" data-a="del" data-id="'+e(h.id)+'">Delete hub</button></div><div id="dl_'+e(h.id)+'"></div></div>'}
-async function load(){const j=await api('/v1/admin/overview');HUBS={};j.hubs.forEach(h=>HUBS[h.id]=h);
+let REG=[];const WHERE={test:'Test server',own:'Their own Cloudflare',icloud:'iCloud'};
+function drawReg(){const q=(document.getElementById('rq').value||'').trim().toLowerCase();const rows=REG.filter(r=>!q||r.hub_code.toLowerCase().includes(q)||r.name.toLowerCase().includes(q));
+document.getElementById('reg').innerHTML=rows.length?rows.map(r=>'<tr><td><code>'+e(r.hub_code)+'</code></td><td>'+e(r.name)+'</td><td>'+d(r.created_at)+'</td><td>'+e(WHERE[r.storage]||r.storage)+'</td></tr>').join(''):'<tr><td colspan="4" class="muted">No hubs yet.</td></tr>'}
+document.getElementById('rq').oninput=drawReg;
+async function load(){const j=await api('/v1/admin/overview');HUBS={};j.hubs.forEach(h=>HUBS[h.id]=h);REG=j.registry||[];drawReg();
 document.getElementById('sub').textContent=j.hubs.length+' hub'+(j.hubs.length===1?'':'s')+' · emails go to '+j.admin_email+(j.email_ready?'':' (email not connected yet)');
 document.getElementById('hubs').innerHTML=j.hubs.length?j.hubs.map(hubCard).join(''):'<div class="card muted">No hubs yet.</div>';
 document.getElementById('codes').innerHTML=j.codes.length?j.codes.map(c=>'<tr><td><code>'+e(c.code)+'</code></td><td>'+c.days+' days</td><td>'+c.uses_left+'</td><td>'+e(c.note)+'</td><td>'+(c.used_by.map(u=>e(u.hub)+' <span class="muted">('+e(u.kind)+', '+d(u.at)+')</span>').join('<br>')||'<span class="muted">not used</span>')+'</td><td><button class="ghost" data-a="dc" data-code="'+e(c.code)+'">Delete</button></td></tr>').join(''):'<tr><td colspan="6" class="muted">No codes yet.</td></tr>';}
@@ -1262,7 +1589,7 @@ async function adminRoutes(env, request, url, path, method) {
 const EXPIRED_OK = new Set(["/v1/me", "/api/me", "/v1/household/renew", "/v1/join/status", "/v1/signout", "/api/logout", "/v1/signout/check", "/v1/recovery"]);
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const method = request.method;
@@ -1282,10 +1609,15 @@ export default {
 
     try {
       if (path === "/" || path === "/v1/health") return json({ ok: true, service: "oikosly-api", mode: hosted ? "test" : "own" });
+      await ensureHubCodes(env, hosted);
+      if (hosted && path === "/v1/registry" && method === "POST") return registryAdd(env, request);
       if (path === "/v1/config" && method === "GET") return config(env, hosted);
       if (path === "/v1/households" && method === "POST") return createHousehold(env, request, hosted);
       if (path === "/v1/join" && method === "POST") return join(env, request, hosted);
       if (path === "/v1/import" && method === "POST") return importHub(env, request, hosted);
+      if (path === "/v1/access/start" && method === "GET") return accessStart(env, request, url);
+      if (path === "/v1/access/callback" && method === "GET") return accessCallback(env, url);
+      if (path === "/v1/access/exchange" && method === "POST") return accessExchange(env, request, hosted);
       let mm = path.match(/^\/v1\/has-household\/([\w-]+)$/);
       if (mm && method === "GET") {
         const r = await env.DB.prepare("SELECT id FROM households WHERE id = ?1").bind(mm[1]).first();
@@ -1304,6 +1636,8 @@ export default {
 
       if (path === "/v1/me" || path === "/api/me") {
         if (!me) return signedOut();
+        // A hub on its own server that couldn't reach the registry when it was made tries again.
+        if (!hosted && !me.registered && ctx) ctx.waitUntil(reportHub(env, me.household.id));
         return path === "/api/me" ? apiMe(env, me) : json({ member: me.member, household: me.household, methods_available: availableMethods(env) });
       }
       if (path === "/v1/signout" || path === "/api/logout") {
@@ -1318,6 +1652,9 @@ export default {
 
       if (path === "/v1/join/status") return json({ status: me.member.status, member: me.member, household: me.household });
       if (path === "/v1/signout/check" && method === "GET") return signoutCheck(env, me);
+      if (path === "/v1/access/ticket" && method === "POST") return accessTicket(env, me);
+      if (path === "/v1/access" && method === "GET") return accessStatus(env, me);
+      if (path === "/v1/access" && method === "DELETE") return accessUnlink(env, me);
       if (path === "/v1/recovery" && method === "POST") {
         if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
         return makeRecovery(env, me);
