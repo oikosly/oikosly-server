@@ -24,6 +24,12 @@
 //   GET  /v1/members, PATCH/DELETE /v1/members/:id
 //   POST/GET /v1/codes, DELETE /v1/codes/:code   (family join codes; link_self signs in another of your devices)
 //   POST /v1/join, GET /v1/join/status, GET /v1/requests, POST /v1/requests/:id, POST /v1/signout
+//   POST /v1/recovery                   parent: make a new recovery code for yourself (replaces the old one)
+//   GET  /v1/signout/check              before signing out: is this the last parent signed in anywhere?
+//
+// Recovery codes: 16 letters and numbers (shown as XXXX-XXXX-XXXX-XXXX). The organizer gets one when the hub
+// is made, and any parent can make a new one. Typed where a join code goes, it signs that parent back in on
+// any device, so a family is never locked out when every parent has signed out. Only a SHA-256 is stored.
 //
 // Hub data the apps read: /api/me, /api/logout, /api/events, /api/tasks, /api/meals, /api/photos, /api/wplan.
 // Other /api/* answer {"soon":true} until they are moved over.
@@ -138,6 +144,65 @@ async function limited(env, key, max, windowSecs) {
   if (row.n >= max) return true;
   await env.DB.prepare("UPDATE rate SET n = n + 1 WHERE key = ?1").bind(key).run();
   return false;
+}
+
+// ---------- recovery codes ----------
+
+let recoveryReady = false;
+async function ensureRecovery(env) {
+  if (recoveryReady) return;
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS recovery_codes (member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE, code_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+  ).run();
+  recoveryReady = true;
+}
+
+const fmtRecovery = (c) => c.match(/.{1,4}/g).join("-");
+
+// Makes a new recovery code for a member, replacing any old one. Returns the code, shown once.
+async function newRecoveryCode(env, memberId) {
+  await ensureRecovery(env);
+  const code = randomCode(16);
+  await env.DB.prepare("INSERT OR REPLACE INTO recovery_codes(member_id, code_hash) VALUES (?1, ?2)").bind(memberId, await sha("rc:" + code)).run();
+  return fmtRecovery(code);
+}
+
+async function hasRecovery(env, memberId) {
+  await ensureRecovery(env);
+  return !!(await env.DB.prepare("SELECT 1 FROM recovery_codes WHERE member_id = ?1").bind(memberId).first());
+}
+
+async function makeRecovery(env, me) {
+  if (me.member.role !== "parent") return err(403, "parents_only", { message: "Only parents have recovery codes." });
+  if (await limited(env, "recovery:" + me.member.id, 10, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  return json({ ok: true, recovery_code: await newRecoveryCode(env, me.member.id) });
+}
+
+// Signs a parent back in with their recovery code. Called from /v1/join when the code is 16 characters.
+async function recover(env, request, code, hosted) {
+  await ensureRecovery(env);
+  const row = await env.DB.prepare(
+    "SELECT m.* FROM recovery_codes r JOIN members m ON m.id = r.member_id WHERE r.code_hash = ?1 AND m.status = 'active' AND m.role = 'parent'"
+  )
+    .bind(await sha("rc:" + code))
+    .first();
+  if (!row) return err(404, "code_not_found", { message: "That recovery code didn't work. Check it and try again." });
+  const hh = await loadHousehold(env, row.household_id, hosted);
+  if (!hh) return err(404, "code_not_found", { message: "That recovery code didn't work. Check it and try again." });
+  // Signing back in still works after a test hub runs out, so its organizer can add a code to keep it going.
+  const token = await startSession(env, row.id, request);
+  return json({ ok: true, token, pending: false, linked: true, recovered: true, member: memberOut(row), household: hh });
+}
+
+// Before signing out: is anyone else who can let people in still signed in? Counts every parent's devices.
+async function signoutCheck(env, me) {
+  if (me.member.role !== "parent" || me.member.status !== "active") return json({ last_parent: false, has_recovery: false });
+  const r = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM sessions s JOIN members m ON m.id = s.member_id WHERE m.household_id = ?1 AND m.role = 'parent' AND m.status = 'active' AND s.token_hash != ?2"
+  )
+    .bind(me.household.id, me.tokenHash)
+    .first();
+  return json({ last_parent: (r?.n || 0) === 0, has_recovery: await hasRecovery(env, me.member.id) });
 }
 
 async function startSession(env, memberId, request) {
@@ -299,9 +364,11 @@ async function createHousehold(env, request, hosted) {
   if (sc) stmts.push(...useCodeStmts(env, sc, hid, "start"));
   await env.DB.batch(stmts);
   const token = await startSession(env, mid, request);
+  const recoveryCode = await newRecoveryCode(env, mid);
   return json({
     ok: true,
     token,
+    recovery_code: recoveryCode,
     member: { id: mid, name: you, role: "parent", is_owner: true, status: "active", color: COLORS[0] },
     household: await loadHousehold(env, hid, hosted),
   });
@@ -466,7 +533,8 @@ async function join(env, request, hosted) {
   if (await limited(env, "join:" + ip, 10, 600)) return err(429, "too_many", { message: "Too many tries. Wait a few minutes and try again." });
   const b = await body(request);
   const code = cleanCode(b.code);
-  if (code.length !== 6) return err(400, "bad_code", { message: "That code should be 6 letters and numbers." });
+  if (code.length === 16) return recover(env, request, code, hosted);
+  if (code.length !== 6) return err(400, "bad_code", { message: "A join code is 6 letters and numbers. A recovery code is 16." });
   const c = await env.DB.prepare("SELECT * FROM join_codes WHERE code = ?1 AND uses_left > 0 AND expires_at > datetime('now')").bind(code).first();
   if (!c) return err(404, "code_not_found", { message: "That code didn't work. Ask a parent for a new one." });
   const hh = await loadHousehold(env, c.household_id, hosted);
@@ -1191,7 +1259,7 @@ async function adminRoutes(env, request, url, path, method) {
 // ---------- router ----------
 
 // While a test hub has run out, only these still work (so the family sees why and can add a code).
-const EXPIRED_OK = new Set(["/v1/me", "/api/me", "/v1/household/renew", "/v1/join/status", "/v1/signout", "/api/logout"]);
+const EXPIRED_OK = new Set(["/v1/me", "/api/me", "/v1/household/renew", "/v1/join/status", "/v1/signout", "/api/logout", "/v1/signout/check", "/v1/recovery"]);
 
 export default {
   async fetch(request, env) {
@@ -1249,6 +1317,11 @@ export default {
       }
 
       if (path === "/v1/join/status") return json({ status: me.member.status, member: me.member, household: me.household });
+      if (path === "/v1/signout/check" && method === "GET") return signoutCheck(env, me);
+      if (path === "/v1/recovery" && method === "POST") {
+        if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+        return makeRecovery(env, me);
+      }
 
       // Everything below needs a member who has been let in.
       if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
