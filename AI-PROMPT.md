@@ -32,3 +32,16 @@ Rules:
 
 When it's done, open the Oikosly app, choose **Your own Cloudflare**, and type the server address and
 setup key.
+
+## Optional: parents sign in with Cloudflare Access
+
+After your hub is running, you can let parents sign in on a new device with Cloudflare Access (an email
+code or a passkey) instead of a join code. First turn on Cloudflare Zero Trust yourself at
+https://one.dash.cloudflare.com (Free plan), and make an API token as the README says. Then paste this:
+
+```text
+In my oikosly-hub folder, run:  node access.mjs
+It will ask me for a Cloudflare API token and my parents' email addresses. Let me type the token myself;
+don't ask me to paste it into this chat, and don't save it anywhere. If it says Zero Trust isn't turned on,
+stop and tell me, because turning it on is my step. Don't change any other Cloudflare Access settings.
+```

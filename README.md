@@ -6,6 +6,10 @@ calendar, chores, meals and more, on Apple TV, iPad and iPhone.
 Run it on your own free Cloudflare account and your family's hub lives only there: Oikosly never
 receives it. It uses Cloudflare Workers and a D1 database, both on Cloudflare's free plan.
 
+Each hub gets a short Hub ID like `OIK-7K3P-Q9XD` when it's made, and keeps it if it moves. So Oikosly can
+help you if you ever need it, your server tells Oikosly's hub list three things only: the Hub ID, the hub's
+name and the date it was made. No people, events or anything else.
+
 Step-by-step guide: **[oikosly.com/own](https://oikosly.com/own)**
 
 ## Three ways to set it up
@@ -52,6 +56,24 @@ need the setup key.
 Already have a hub on the Oikosly test server? In the app, open **More > Family and sign-in** and choose
 **Move to your own Cloudflare**. Everything moves over, and every device in your family follows.
 
+## Parents: sign in with Cloudflare Access (optional)
+
+Instead of asking for a join code each time a parent gets a new phone or iPad, parents can sign in with
+[Cloudflare Access](https://www.cloudflare.com/zero-trust/products/access/) (an email code or a passkey).
+Cloudflare Zero Trust is free for up to 50 people, but turning it on in your Cloudflare account is your step:
+open [one.dash.cloudflare.com](https://one.dash.cloudflare.com), pick a team name and choose the Free plan.
+
+Then make an API token at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens)
+with **Access: Apps and Policies Write** and **Access: Organizations, Identity Providers, and Groups Write**,
+and run:
+
+```
+node access.mjs
+```
+
+It asks for the token (it isn't saved) and the parents' email addresses, then sets everything up. In the
+app, each parent links it once in **More > Family and sign-in > Link my Cloudflare Access sign-in**.
+
 ## Keeping it up to date
 
 Run the setup script again, or `npm run deploy` in your copy. It keeps your database and setup key.
@@ -63,5 +85,6 @@ If you used the Deploy button, Cloudflare redeploys whenever your GitHub copy ch
 - `migrations/`: the database tables.
 - `wrangler.jsonc`: Cloudflare settings. `SERVER_MODE` must stay `private`.
 - `setup.mjs`, `setup.sh`, `setup.ps1`: the setup script and its one-line installers.
+- `access.mjs`: optional Cloudflare Access sign-in for parents.
 
 Questions: [support@oikosly.com](mailto:support@oikosly.com)
