@@ -1,0 +1,27 @@
+{
+  "name": "oikosly-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Your family's own Oikosly hub server on your own free Cloudflare account.",
+  "scripts": {
+    "deploy": "npm run db:migrate && wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply DB --remote",
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.171.0"
+  },
+  "cloudflare": {
+    "label": "Oikosly family hub server",
+    "products": ["Workers", "D1"],
+    "categories": ["storage"],
+    "bindings": {
+      "SETUP_KEY": {
+        "description": "Make up a long password for your hub (at least 16 letters and numbers) and write it down. You type it into the Oikosly app once, when you create your hub. Anyone with this key and your server address could create a hub on it, so keep it private."
+      },
+      "SERVER_MODE": {
+        "description": "Leave this as `private`. It makes this a server for one family."
+      }
+    }
+  }
+}
