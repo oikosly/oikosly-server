@@ -28,6 +28,8 @@
 //   GET  /v1/signout/check              before signing out: is this the last parent signed in anywhere?
 //   GET  /v1/access/start, /v1/access/callback, POST /v1/access/exchange   Cloudflare Access sign-in (own servers)
 //   POST /v1/access/ticket, GET/DELETE /v1/access                            parent: add, check or remove it
+//   POST /v1/apple/nonce, POST /v1/auth/apple {identity_token, nonce}   Sign in with Apple (from the apps)
+//   GET/POST/DELETE /v1/apple            signed in: check, link (with a fresh Apple token) or remove Sign in with Apple
 //   POST /v1/registry                    api.oikosly.com only: a hub adds its Hub ID, name and date made
 //   GET/POST /v1/calendars, PATCH/DELETE /v1/calendars/:id, POST /v1/calendars/:id/refresh
 //                                       calendar links (iCal/webcal): parents add, rename, set whose, remove or refresh.
@@ -58,6 +60,9 @@ const HOSTED_HOSTS = ["api.oikosly.com"];
 const DEFAULT_ADMIN_EMAIL = "";
 const DEFAULT_MAIL_FROM = "alerts@oikosly.com";
 const EXPORT_FORMAT = "oikosly-hub";
+// "own" for a family's own server; "icloud" when this file runs inside the apps on the family's iCloud (env.STORAGE).
+let OWN_KIND = "own";
+const inICloud = (env) => env.STORAGE === "icloud";
 
 const json = (data, status = 200, extraHeaders = {}) =>
   new Response(JSON.stringify(data), {
@@ -398,6 +403,155 @@ async function accessUnlink(env, me) {
   return json({ ok: true });
 }
 
+// ---------- Sign in with Apple (in the apps) ----------
+// The apps show Apple's own "Sign in with Apple" button. Apple gives the app an identity token (a JWT it
+// signs), and the app sends it here. Nothing needs setting up on any server: the token is checked against
+// Apple's published keys, and it must be made for one of Oikosly's apps. A person first links their Apple
+// Account in Settings while signed in; after that, Sign in with Apple signs them in on any new device.
+// It only works while the family allows it ("apple" in the hub's allowed_methods, on for new hubs).
+// Each try starts with a one-time nonce from POST /v1/apple/nonce, so a token can't be used twice.
+const APPLE_ISS = "https://appleid.apple.com";
+const APPLE_APPS = ["com.oikosly.app", "com.oikosly.app.phone"];
+let appleKeys = { at: 0, keys: [] };
+const APPLE_OFF = "Your family hasn't switched on Sign in with Apple. A parent can turn it on in More, then Family and sign-in.";
+
+function appleAudiences(env) {
+  const extra = String(env.APPLE_APP_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return [...APPLE_APPS, ...extra];
+}
+
+async function verifyAppleToken(env, jwt, nonce) {
+  try {
+    const [h, p, s] = String(jwt || "").split(".");
+    if (!h || !p || !s) return null;
+    const head = JSON.parse(new TextDecoder().decode(b64urlBytes(h)));
+    const claims = JSON.parse(new TextDecoder().decode(b64urlBytes(p)));
+    if (head.alg !== "RS256") return null;
+    if (Date.now() - appleKeys.at > 3600e3 || !appleKeys.keys.some((k) => k.kid === head.kid)) {
+      const r = await fetch(APPLE_ISS + "/auth/keys", { headers: { accept: "application/json" } });
+      appleKeys = { at: Date.now(), keys: (await r.json()).keys || [] };
+    }
+    const jwk = appleKeys.keys.find((k) => k.kid === head.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlBytes(s), new TextEncoder().encode(h + "." + p)))) return null;
+    if (claims.iss !== APPLE_ISS) return null;
+    const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!aud.some((a) => appleAudiences(env).includes(a))) return null;
+    if (!(Number(claims.exp) > Date.now() / 1000 - 60)) return null;
+    if (!nonce || claims.nonce !== nonce) return null;
+    if (!claims.sub) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+// Checks the token and uses up its nonce. Returns Apple's claims, or null.
+async function appleClaims(env, b) {
+  const nonce = String(b.nonce || "");
+  const claims = await verifyAppleToken(env, b.identity_token, nonce);
+  if (!claims) return null;
+  if (!(await flowTake(env, "apple_nonce", nonce))) return null;
+  return claims;
+}
+
+// POST /v1/apple/nonce: a one-time nonce for the next Sign in with Apple.
+async function appleNonce(env, request) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "apple:" + ip, 60, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  const nonce = newToken();
+  await flowPut(env, "apple_nonce", nonce);
+  return json({ ok: true, nonce });
+}
+
+// POST /v1/auth/apple {identity_token, nonce}: signs in whoever linked this Apple Account.
+async function appleSignIn(env, request, hosted) {
+  const b = await body(request);
+  const claims = await appleClaims(env, b);
+  if (!claims) return err(401, "apple_failed", { message: "Sign in with Apple didn't work. Try again." });
+  const m = await env.DB.prepare(
+    "SELECT m.* FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'apple' AND i.subject = ?1 AND m.status = 'active'"
+  )
+    .bind(String(claims.sub))
+    .first();
+  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
+  if (hh && !hh.allowed_methods.includes("apple")) return err(403, "apple_off", { message: APPLE_OFF });
+  if (!hh) {
+    return err(404, "apple_not_linked", {
+      message: "This Apple Account isn't linked to anyone in a hub yet. Join with a code first, then link Sign in with Apple in Settings.",
+    });
+  }
+  const token = await startSession(env, m.id, request);
+  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+}
+
+// POST /v1/apple {identity_token, nonce}: links the signed-in person's Apple Account.
+async function appleLink(env, me, request) {
+  if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  if (!me.household.allowed_methods.includes("apple")) return err(403, "apple_off", { message: APPLE_OFF });
+  const b = await body(request);
+  const claims = await appleClaims(env, b);
+  if (!claims) return err(401, "apple_failed", { message: "Sign in with Apple didn't work. Try again." });
+  const sub = String(claims.sub);
+  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'apple' AND subject = ?1").bind(sub).first();
+  if (taken && taken.member_id !== me.member.id) {
+    return err(409, "apple_in_use", { message: "That Apple Account is already linked to someone else here." });
+  }
+  const email = claims.email ? String(claims.email).slice(0, 200) : null;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM identities WHERE provider = 'apple' AND member_id = ?1").bind(me.member.id),
+    env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'apple', ?3, ?4)").bind(id("id"), me.member.id, sub, email),
+  ]);
+  return json({ ok: true, linked: true, email });
+}
+
+async function appleStatus(env, me) {
+  const r = await env.DB.prepare("SELECT email FROM identities WHERE provider = 'apple' AND member_id = ?1").bind(me.member.id).first();
+  return json({ available: true, linked: !!r, email: r ? r.email : null });
+}
+
+async function appleUnlink(env, me) {
+  await env.DB.prepare("DELETE FROM identities WHERE provider = 'apple' AND member_id = ?1").bind(me.member.id).run();
+  return json({ ok: true });
+}
+
+// ---------- iCloud: taking access away from removed people ----------
+// In iCloud the hub is shared with each family member's own Apple Account. Every request from the app says which
+// iCloud user the device is (x-oikosly-icloud-user, its CloudKit user record name), and the hub notes which person
+// signed in from it. The organizer's devices ask GET /v1/icloud/revoke for iCloud users whose people have all been
+// removed, and take them off the family's iCloud share. Only used when this file runs in the apps (env.STORAGE).
+let icloudUsersReady = false;
+const icloudSeen = new Set();
+async function ensureIcloudUsers(env) {
+  if (icloudUsersReady) return;
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS icloud_users (user_record TEXT NOT NULL, member_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_record, member_id))"
+  ).run();
+  icloudUsersReady = true;
+}
+
+async function noteIcloudUser(env, request, me) {
+  const u = String(request.headers.get("x-oikosly-icloud-user") || "");
+  if (!u || u.length > 200 || !/^[\w.:-]+$/.test(u)) return;
+  const k = u + "|" + me.member.id;
+  if (icloudSeen.has(k)) return;
+  await ensureIcloudUsers(env);
+  await env.DB.prepare("INSERT OR IGNORE INTO icloud_users(user_record, member_id) VALUES (?1, ?2)").bind(u, me.member.id).run();
+  icloudSeen.add(k);
+}
+
+async function icloudRevokeList(env) {
+  await ensureIcloudUsers(env);
+  const rows = (
+    await env.DB.prepare(
+      `SELECT DISTINCT user_record FROM icloud_users WHERE user_record NOT IN (
+         SELECT u.user_record FROM icloud_users u JOIN members m ON m.id = u.member_id WHERE m.status != 'removed')`
+    ).all()
+  ).results;
+  return json({ revoke: rows.map((r) => r.user_record) });
+}
+
 // ---------- Hub IDs and the hub registry ----------
 // Every hub gets a short ID like OIK-7K3P-Q9XD when it's made. It stays the same when the hub moves
 // (test server, the family's own Cloudflare, iCloud) or is exported and imported, so Oikosly can tell hubs apart.
@@ -478,7 +632,7 @@ async function reportHub(env, hid) {
     const r = await fetch(REGISTRY_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ hub_code: code, name: h.name, created_at: isoOut(h.created_at), storage: "own" }),
+      body: JSON.stringify({ hub_code: code, name: h.name, created_at: isoOut(h.created_at), storage: OWN_KIND }),
       signal: AbortSignal.timeout(4000),
     });
     if (!r.ok) return false;
@@ -538,7 +692,7 @@ function hhOut(row, hosted) {
     name: row.name,
     tz: row.tz || "",
     allowed_methods: parseList(row.allowed_methods),
-    server: hosted ? "test" : "own",
+    server: hosted ? "test" : OWN_KIND,
     expires_at: exp ? isoOut(exp) : null,
     days_left: null,
     expired: false,
@@ -596,7 +750,7 @@ function availableMethods(env) {
   const m = ["code"];
   if (env.GOOGLE_CLIENT_ID) m.push("google");
   if (env.MICROSOFT_CLIENT_ID) m.push("microsoft");
-  if (env.APPLE_SERVICES_ID) m.push("apple");
+  m.push("apple"); // Sign in with Apple runs in the apps, so every server can check it
   if (env.EMAIL_SENDER_READY) m.push("email");
   if (accessConf(env)) m.push("cloudflare_access");
   return m;
@@ -636,13 +790,14 @@ function useCodeStmts(env, sc, householdId, kind) {
 // ---------- setup routes ----------
 
 async function config(env, hosted) {
-  const out = { ok: true, service: "oikosly", mode: hosted ? "test" : "own", methods: availableMethods(env), version: 2 };
+  const out = { ok: true, service: "oikosly", mode: hosted ? "test" : OWN_KIND, methods: availableMethods(env), version: 2 };
   if (hosted) {
     out.needs = "server_code";
   } else {
-    out.needs = "setup_key";
+    // In iCloud the hub is the family's own iCloud: nothing extra is needed to make it.
+    out.needs = inICloud(env) ? "nothing" : "setup_key";
     out.has_hub = (await householdCount(env)) > 0;
-    out.ready = !!env.SETUP_KEY;
+    out.ready = inICloud(env) || !!env.SETUP_KEY;
   }
   return json(out);
 }
@@ -662,9 +817,11 @@ async function createHousehold(env, request, hosted) {
     sc = await findServerCode(env, b.server_code);
     if (!sc) return err(403, "server_code_not_found", { message: "That test server code didn't work. Check it, or ask for a new one." });
   } else {
-    if (!env.SETUP_KEY) return err(503, "setup_key_missing", { message: "This server isn't finished. Run the Oikosly setup again." });
-    if (!(await sameSecret(b.setup_key, env.SETUP_KEY))) return err(403, "setup_key_wrong", { message: "That setup key doesn't match this server." });
-    if ((await householdCount(env)) > 0) return err(409, "hub_exists", { message: "This server already has a hub. Join it with a code from a parent." });
+    if (!inICloud(env)) {
+      if (!env.SETUP_KEY) return err(503, "setup_key_missing", { message: "This server isn't finished. Run the Oikosly setup again." });
+      if (!(await sameSecret(b.setup_key, env.SETUP_KEY))) return err(403, "setup_key_wrong", { message: "That setup key doesn't match this server." });
+    }
+    if ((await householdCount(env)) > 0) return err(409, "hub_exists", { message: inICloud(env) ? "Your iCloud already has an Oikosly hub. Join it with a code from a parent." : "This server already has a hub. Join it with a code from a parent." });
   }
 
   const tz = String(b.tz || "").slice(0, 60);
@@ -672,7 +829,7 @@ async function createHousehold(env, request, hosted) {
   const mid = id("m");
   const expires = sc ? sqlTime(Date.now() + sc.days * DAY_MS) : null;
   const stmts = [
-    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
+    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\",\"apple\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
     env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color) VALUES (?1, ?2, ?3, 'parent', 1, 'active', ?4)").bind(mid, hid, you, COLORS[0]),
   ];
   if (sc) stmts.push(...useCodeStmts(env, sc, hid, "start"));
@@ -1654,8 +1811,10 @@ async function importHub(env, request, hosted) {
   const ip = request.headers.get("cf-connecting-ip") || "x";
   if (await limited(env, "import:" + ip, 10, 3600)) return err(429, "too_many");
   const b = await body(request);
-  if (!env.SETUP_KEY) return err(503, "setup_key_missing", { message: "This server isn't finished. Run the Oikosly setup again." });
-  if (!(await sameSecret(b.setup_key, env.SETUP_KEY))) return err(403, "setup_key_wrong", { message: "That setup key doesn't match this server." });
+  if (!inICloud(env)) {
+    if (!env.SETUP_KEY) return err(503, "setup_key_missing", { message: "This server isn't finished. Run the Oikosly setup again." });
+    if (!(await sameSecret(b.setup_key, env.SETUP_KEY))) return err(403, "setup_key_wrong", { message: "That setup key doesn't match this server." });
+  }
   if ((await householdCount(env)) > 0) return err(409, "hub_exists", { message: "This server already has a hub." });
   const d = b.data || {};
   if (d.format !== EXPORT_FORMAT || !d.household || !String(d.household.id || "").startsWith("hh_")) return err(400, "bad_data");
@@ -2265,6 +2424,7 @@ const EXPIRED_OK = new Set(["/v1/me", "/api/me", "/v1/household/renew", "/v1/joi
 
 export default {
   async fetch(request, env, ctx) {
+    if (inICloud(env)) OWN_KIND = "icloud";
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const method = request.method;
@@ -2283,7 +2443,7 @@ export default {
     }
 
     try {
-      if (path === "/" || path === "/v1/health") return json({ ok: true, service: "oikosly-api", mode: hosted ? "test" : "own" });
+      if (path === "/" || path === "/v1/health") return json({ ok: true, service: "oikosly-api", mode: hosted ? "test" : OWN_KIND });
       await ensureHubCodes(env, hosted);
       await ensureFeeds(env);
       if (hosted && path === "/v1/registry" && method === "POST") return registryAdd(env, request);
@@ -2294,6 +2454,8 @@ export default {
       if (path === "/v1/access/start" && method === "GET") return accessStart(env, request, url);
       if (path === "/v1/access/callback" && method === "GET") return accessCallback(env, url);
       if (path === "/v1/access/exchange" && method === "POST") return accessExchange(env, request, hosted);
+      if (path === "/v1/apple/nonce" && method === "POST") return appleNonce(env, request);
+      if (path === "/v1/auth/apple" && method === "POST") return appleSignIn(env, request, hosted);
       let mm = path.match(/^\/v1\/has-household\/([\w-]+)$/);
       if (mm && method === "GET") {
         const r = await env.DB.prepare("SELECT id FROM households WHERE id = ?1").bind(mm[1]).first();
@@ -2304,6 +2466,7 @@ export default {
       if (hosted && mm && method === "GET") return download(env, mm[1]);
 
       const me = await whoami(env, request, hosted);
+      if (me && inICloud(env)) await noteIcloudUser(env, request, me);
       const signedOut = async () => {
         const to = await movedTo(env, request);
         if (to) return err(410, "hub_moved", { moved_to: to, message: "Your hub has moved." });
@@ -2331,6 +2494,9 @@ export default {
       if (path === "/v1/access/ticket" && method === "POST") return accessTicket(env, me);
       if (path === "/v1/access" && method === "GET") return accessStatus(env, me);
       if (path === "/v1/access" && method === "DELETE") return accessUnlink(env, me);
+      if (path === "/v1/apple" && method === "GET") return appleStatus(env, me);
+      if (path === "/v1/apple" && method === "POST") return appleLink(env, me, request);
+      if (path === "/v1/apple" && method === "DELETE") return appleUnlink(env, me);
       if (path === "/v1/recovery" && method === "POST") {
         if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
         return makeRecovery(env, me);
@@ -2339,6 +2505,7 @@ export default {
       // Everything below needs a member who has been let in.
       if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
 
+      if (inICloud(env) && path === "/v1/icloud/revoke" && method === "GET") return icloudRevokeList(env);
       if (path === "/v1/household/renew" && method === "POST") return renew(env, me, request, hosted);
       if (path === "/v1/household" && (method === "PATCH" || method === "PUT")) return updateHousehold(env, me, request, hosted);
       if (path === "/v1/export" && method === "GET") {
