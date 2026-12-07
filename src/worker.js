@@ -29,6 +29,10 @@
 //   GET  /v1/access/start, /v1/access/callback, POST /v1/access/exchange   Cloudflare Access sign-in (own servers)
 //   POST /v1/access/ticket, GET/DELETE /v1/access                            parent: add, check or remove it
 //   POST /v1/registry                    api.oikosly.com only: a hub adds its Hub ID, name and date made
+//   GET/POST /v1/calendars, PATCH/DELETE /v1/calendars/:id, POST /v1/calendars/:id/refresh
+//                                       calendar links (iCal/webcal): parents add, rename, set whose, remove or refresh.
+//                                       Their events come back in GET /api/events as read-only rows (ids start fe-),
+//                                       fetched again about hourly while the hub is in use. Only parents see the link.
 //
 // Recovery codes: 16 letters and numbers (shown as XXXX-XXXX-XXXX-XXXX). The organizer gets one when the hub
 // is made, and any parent can make a new one. Typed where a join code goes, it signs that parent back in on
@@ -930,6 +934,659 @@ async function decide(env, me, reqId, request) {
   return err(400, "decision_needed");
 }
 
+
+// ---------- Calendar links (iCal / webcal subscriptions) ----------
+// A parent pastes a calendar's iCal link (Google "Secret address in iCal format", iCloud public calendar,
+// Outlook "Publish calendar" ICS link, a school or team calendar). The server reads it about once an hour,
+// while someone is looking at the hub, and keeps a copy of the events from two weeks ago to six months ahead.
+// They show in every app like other events, read only, in the color of the person they belong to.
+// The link itself is shown only to parents, because a calendar's secret link lets anyone read it.
+
+const FEED_MAX = 10;
+const FEED_REFRESH_MS = 60 * 60e3;
+const FEED_MAX_BYTES = 3 * 1024 * 1024;
+const FEED_PAST_DAYS = 14;
+const FEED_AHEAD_DAYS = 190;
+const FEED_MAX_ROWS = 1500;
+
+let feedsReady = false;
+async function ensureFeeds(env) {
+  if (feedsReady) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS calendar_feeds (
+         id TEXT PRIMARY KEY, household_id TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, who TEXT NOT NULL DEFAULT '[]',
+         created_by TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+         fetched_at INTEGER NOT NULL DEFAULT 0, ok_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '',
+         event_count INTEGER NOT NULL DEFAULT 0)`
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS calendar_feeds_hh ON calendar_feeds(household_id)"),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS feed_events (
+         id TEXT PRIMARY KEY, feed_id TEXT NOT NULL, household_id TEXT NOT NULL, title TEXT NOT NULL,
+         start_utc TEXT NOT NULL, end_utc TEXT, all_day INTEGER NOT NULL DEFAULT 0, location TEXT NOT NULL DEFAULT '',
+         notes TEXT NOT NULL DEFAULT '', is_private INTEGER NOT NULL DEFAULT 0)`
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS feed_events_hh ON feed_events(household_id, start_utc)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS feed_events_feed ON feed_events(feed_id)"),
+  ]);
+  feedsReady = true;
+}
+
+function cleanFeedUrl(raw) {
+  let s = String(raw || "").trim();
+  s = s.replace(/^webcals?:\/\//i, "https://");
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  if (u.username || u.password) return null;
+  const h = u.hostname.toLowerCase();
+  if (!h.includes(".") || h.startsWith("[") || /^[\d.]+$/.test(h)) return null;
+  if (/(^|\.)(localhost|local|internal|lan|home|arpa)$/.test(h)) return null;
+  const out = u.toString();
+  return out.length <= 2000 ? out : null;
+}
+
+const FEED_MESSAGES = {
+  private: "That calendar is private. Use its secret or public link in iCal format.",
+  not_found: "That calendar link doesn't work anymore. Copy a fresh one from the calendar.",
+  not_calendar: "That link isn't a calendar. Look for a link in iCal format, often ending in .ics or starting with webcal://.",
+  too_big: "That calendar is too big to show (over 3 MB).",
+  unreachable: "Couldn't reach that calendar. Oikosly tries again within the hour.",
+};
+const feedMessage = (s) => (s ? FEED_MESSAGES[s] || FEED_MESSAGES.unreachable : "");
+
+async function fetchFeedText(url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch(url, {
+      headers: { "user-agent": "Oikosly-Calendar/1.0 (+https://oikosly.com)", accept: "text/calendar, text/plain;q=0.9, */*;q=0.5" },
+      redirect: "follow",
+      signal: ctl.signal,
+    });
+    if (r.status === 401 || r.status === 403) return { error: "private" };
+    if (r.status === 404 || r.status === 410) return { error: "not_found" };
+    if (!r.ok || !r.body) return { error: "unreachable" };
+    const reader = r.body.getReader();
+    const chunks = [];
+    let n = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > FEED_MAX_BYTES) {
+        ctl.abort();
+        return { error: "too_big" };
+      }
+      chunks.push(value);
+    }
+    const buf = new Uint8Array(n);
+    let o = 0;
+    for (const c of chunks) {
+      buf.set(c, o);
+      o += c.length;
+    }
+    const text = new TextDecoder().decode(buf);
+    if (!/BEGIN:VCALENDAR/i.test(text.slice(0, 4000))) return { error: "not_calendar" };
+    return { text };
+  } catch (e) {
+    return { error: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// --- iCal reading ---
+
+function icsLines(text) {
+  const out = [];
+  for (const l of text.replace(/\r\n|\r/g, "\n").split("\n")) {
+    if ((l.startsWith(" ") || l.startsWith("\t")) && out.length) out[out.length - 1] += l.slice(1);
+    else if (l.trim()) out.push(l);
+  }
+  return out;
+}
+
+function icsProp(line) {
+  let i = 0;
+  let q = false;
+  for (; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') q = !q;
+    else if (c === ":" && !q) break;
+  }
+  const parts = line.slice(0, i).split(";");
+  const params = {};
+  for (const p of parts.slice(1)) {
+    const k = p.indexOf("=");
+    if (k > 0) params[p.slice(0, k).toUpperCase()] = p.slice(k + 1).replace(/^"|"$/g, "");
+  }
+  return { name: parts[0].toUpperCase(), params, value: line.slice(i + 1) };
+}
+
+const icsText = (v) => String(v || "").replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1").trim();
+
+function icsEvents(text) {
+  const evs = [];
+  let cur = null;
+  let depth = 0;
+  let calTz = "";
+  for (const line of icsLines(text)) {
+    const p = icsProp(line);
+    if (p.name === "BEGIN") {
+      if (cur) depth++;
+      else if (p.value.trim().toUpperCase() === "VEVENT") {
+        cur = { exdates: [], rdates: [] };
+        depth = 0;
+      }
+      continue;
+    }
+    if (p.name === "END") {
+      if (cur) {
+        if (depth > 0) depth--;
+        else if (p.value.trim().toUpperCase() === "VEVENT") {
+          evs.push(cur);
+          cur = null;
+        }
+      }
+      continue;
+    }
+    if (!cur) {
+      if (p.name === "X-WR-TIMEZONE") calTz = p.value.trim();
+      continue;
+    }
+    if (depth > 0) continue; // alarms inside the event
+    if (p.name === "UID") cur.uid = p.value.trim();
+    else if (p.name === "SUMMARY") cur.title = icsText(p.value);
+    else if (p.name === "LOCATION") cur.location = icsText(p.value);
+    else if (p.name === "DESCRIPTION") cur.notes = icsText(p.value);
+    else if (p.name === "DTSTART") cur.start = p;
+    else if (p.name === "DTEND") cur.end = p;
+    else if (p.name === "DURATION") cur.duration = p.value.trim();
+    else if (p.name === "RRULE") cur.rrule = p.value.trim();
+    else if (p.name === "EXDATE") cur.exdates.push(p);
+    else if (p.name === "RDATE") cur.rdates.push(p);
+    else if (p.name === "RECURRENCE-ID") cur.recurrenceId = p;
+    else if (p.name === "STATUS") cur.status = p.value.trim().toUpperCase();
+    else if (p.name === "CLASS") cur.cls = p.value.trim().toUpperCase();
+  }
+  return { evs, calTz };
+}
+
+// Windows time zone names that Outlook and Exchange put in calendars.
+const WIN_TZ = {
+  "Eastern Standard Time": "America/New_York", "US Eastern Standard Time": "America/Indiana/Indianapolis",
+  "Central Standard Time": "America/Chicago", "Mountain Standard Time": "America/Denver",
+  "US Mountain Standard Time": "America/Phoenix", "Pacific Standard Time": "America/Los_Angeles",
+  "Alaskan Standard Time": "America/Anchorage", "Hawaiian Standard Time": "Pacific/Honolulu",
+  "Atlantic Standard Time": "America/Halifax", "Newfoundland Standard Time": "America/St_Johns",
+  "Canada Central Standard Time": "America/Regina", "Central America Standard Time": "America/Guatemala",
+  "Mexico Standard Time": "America/Mexico_City", "Central Standard Time (Mexico)": "America/Mexico_City",
+  "SA Pacific Standard Time": "America/Bogota", "E. South America Standard Time": "America/Sao_Paulo",
+  "GMT Standard Time": "Europe/London", "Greenwich Standard Time": "Atlantic/Reykjavik",
+  "W. Europe Standard Time": "Europe/Berlin", "Romance Standard Time": "Europe/Paris",
+  "Central Europe Standard Time": "Europe/Budapest", "Central European Standard Time": "Europe/Warsaw",
+  "E. Europe Standard Time": "Europe/Chisinau", "FLE Standard Time": "Europe/Kiev", "GTB Standard Time": "Europe/Bucharest",
+  "South Africa Standard Time": "Africa/Johannesburg", "Israel Standard Time": "Asia/Jerusalem",
+  "Arabian Standard Time": "Asia/Dubai", "India Standard Time": "Asia/Kolkata", "China Standard Time": "Asia/Shanghai",
+  "Singapore Standard Time": "Asia/Singapore", "Tokyo Standard Time": "Asia/Tokyo", "Korea Standard Time": "Asia/Seoul",
+  "AUS Eastern Standard Time": "Australia/Sydney", "E. Australia Standard Time": "Australia/Brisbane",
+  "W. Australia Standard Time": "Australia/Perth", "New Zealand Standard Time": "Pacific/Auckland",
+  UTC: "UTC", "Coordinated Universal Time": "UTC",
+};
+
+function zoneOk(z) {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: z });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pickZone(tzid, fallback) {
+  if (!tzid) return fallback;
+  let z = String(tzid).trim();
+  if (WIN_TZ[z]) z = WIN_TZ[z];
+  if (zoneOk(z)) return z;
+  const m = z.match(/([A-Za-z]+\/[A-Za-z_+-]+(?:\/[A-Za-z_+-]+)?)$/);
+  if (m && zoneOk(m[1])) return m[1];
+  return fallback;
+}
+
+const zoneFmts = new Map();
+function zoneOffsetMs(zone, utcMs) {
+  if (zone === "UTC") return 0;
+  let f = zoneFmts.get(zone);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    zoneFmts.set(zone, f);
+  }
+  const t = Math.floor(utcMs / 1000) * 1000;
+  const p = {};
+  for (const x of f.formatToParts(new Date(t))) p[x.type] = x.value;
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - t;
+}
+
+// Wall-clock times are kept as "naive" milliseconds (the clock reading treated as if it were UTC), so repeats
+// step through days without daylight saving getting in the way. naiveToUtc turns one into a real moment.
+function naiveToUtc(naive, zone) {
+  if (zone === "UTC") return naive;
+  const off = zoneOffsetMs(zone, naive);
+  let t = naive - off;
+  const off2 = zoneOffsetMs(zone, t);
+  if (off2 !== off) t = naive - off2;
+  return t;
+}
+const utcToNaive = (utc, zone) => utc + zoneOffsetMs(zone, utc);
+
+function icsTime(p, zone) {
+  if (!p) return null;
+  const v = p.value.trim();
+  let m = v.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (m || String(p.params.VALUE || "").toUpperCase() === "DATE") {
+    m = m || v.match(/^(\d{4})(\d{2})(\d{2})/);
+    if (!m) return null;
+    return { allDay: true, naive: Date.UTC(+m[1], +m[2] - 1, +m[3]), zone };
+  }
+  m = v.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/i);
+  if (!m) return null;
+  return {
+    allDay: false,
+    naive: Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)),
+    zone: m[7] ? "UTC" : pickZone(p.params.TZID, zone),
+  };
+}
+
+// The moments listed in an EXDATE, RDATE or RECURRENCE-ID line, as naive times in `zone`.
+function icsTimeList(p, zone) {
+  const out = [];
+  for (const v of p.value.split(",")) {
+    const t = icsTime({ params: p.params, value: v }, zone);
+    if (t) out.push(t.allDay ? t.naive : utcToNaive(naiveToUtc(t.naive, t.zone), zone));
+  }
+  return out;
+}
+
+function icsDuration(s) {
+  const m = String(s || "").match(/^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i);
+  if (!m) return null;
+  const secs = (+m[2] || 0) * 604800 + (+m[3] || 0) * 86400 + (+m[4] || 0) * 3600 + (+m[5] || 0) * 60 + (+m[6] || 0);
+  return (m[1] === "-" ? -1 : 1) * secs * 1000;
+}
+
+const WEEKDAYS = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+
+// Days of one month that match BYDAY / BYMONTHDAY (or the start's day of the month).
+function monthDays(y, mo, r, startDay) {
+  const dim = new Date(Date.UTC(y, mo + 1, 0)).getUTCDate();
+  let days = [];
+  if (r.bymonthday) {
+    for (const d of r.bymonthday) {
+      const x = d > 0 ? d : dim + d + 1;
+      if (x >= 1 && x <= dim) days.push(x);
+    }
+  } else if (r.byday) {
+    for (const b of r.byday) {
+      const all = [];
+      for (let d = 1; d <= dim; d++) if (new Date(Date.UTC(y, mo, d)).getUTCDay() === b.wd) all.push(d);
+      if (!b.n) days.push(...all);
+      else {
+        const x = b.n > 0 ? all[b.n - 1] : all[all.length + b.n];
+        if (x) days.push(x);
+      }
+    }
+  } else if (startDay <= dim) days.push(startDay);
+  days = [...new Set(days)].sort((a, b) => a - b);
+  if (r.bysetpos && days.length) {
+    const pick = [];
+    for (const p of r.bysetpos) {
+      const x = p > 0 ? days[p - 1] : days[days.length + p];
+      if (x) pick.push(x);
+    }
+    days = [...new Set(pick)].sort((a, b) => a - b);
+  }
+  return days;
+}
+
+// Every start (naive time) of a repeating event up to `endNaive`, counting from the first one.
+function expandRule(startNaive, zone, allDay, ruleText, endNaive) {
+  const r = {};
+  for (const kv of ruleText.split(";")) {
+    const k = kv.indexOf("=");
+    if (k > 0) r[kv.slice(0, k).toUpperCase()] = kv.slice(k + 1).toUpperCase();
+  }
+  const freq = r.FREQ;
+  if (!["DAILY", "WEEKLY", "MONTHLY", "YEARLY"].includes(freq)) return [startNaive];
+  const interval = Math.max(1, parseInt(r.INTERVAL || "1", 10) || 1);
+  const count = r.COUNT ? Math.max(1, parseInt(r.COUNT, 10) || 1) : Infinity;
+  let until = Infinity;
+  if (r.UNTIL) {
+    const m = r.UNTIL.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/);
+    if (m) {
+      const nv = Date.UTC(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 23, m[5] ? +m[5] : 59, m[6] ? +m[6] : 59);
+      until = m[7] && !allDay ? utcToNaive(nv, zone) : nv;
+    }
+  }
+  const spec = {
+    byday: r.BYDAY
+      ? r.BYDAY.split(",").map((x) => {
+          const m = x.match(/^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/);
+          return m ? { n: m[1] ? +m[1] : 0, wd: WEEKDAYS[m[2]] } : null;
+        }).filter(Boolean)
+      : null,
+    bymonthday: r.BYMONTHDAY ? r.BYMONTHDAY.split(",").map(Number).filter((n) => n && Math.abs(n) <= 31) : null,
+    bymonth: r.BYMONTH ? r.BYMONTH.split(",").map(Number).filter((n) => n >= 1 && n <= 12) : null,
+    bysetpos: r.BYSETPOS ? r.BYSETPOS.split(",").map(Number).filter((n) => n) : null,
+  };
+  const tod = ((startNaive % DAY_MS) + DAY_MS) % DAY_MS;
+  const s = new Date(startNaive);
+  const sy = s.getUTCFullYear();
+  const sm = s.getUTCMonth();
+  const sd = s.getUTCDate();
+  const out = [];
+  let n = 0;
+  const stop = Math.min(until, endNaive);
+  for (let k = 0; k < 20000; k++) {
+    let cands = [];
+    if (freq === "DAILY") {
+      const d = startNaive - tod + k * interval * DAY_MS;
+      if (d > stop) break;
+      const dt = new Date(d);
+      if (spec.bymonth && !spec.bymonth.includes(dt.getUTCMonth() + 1)) continue;
+      if (spec.byday && !spec.byday.some((b) => b.wd === dt.getUTCDay())) continue;
+      if (spec.bymonthday && !spec.bymonthday.includes(dt.getUTCDate())) continue;
+      cands = [d];
+    } else if (freq === "WEEKLY") {
+      const wkst = WEEKDAYS[r.WKST] ?? 1;
+      const day0 = startNaive - tod;
+      const back = (new Date(day0).getUTCDay() - wkst + 7) % 7;
+      const ws = day0 - back * DAY_MS + k * interval * 7 * DAY_MS;
+      if (ws > stop) break;
+      const wds = spec.byday ? spec.byday.map((b) => b.wd) : [new Date(day0).getUTCDay()];
+      for (let i = 0; i < 7; i++) {
+        const d = ws + i * DAY_MS;
+        if (wds.includes(new Date(d).getUTCDay())) cands.push(d);
+      }
+      if (spec.bymonth) cands = cands.filter((d) => spec.bymonth.includes(new Date(d).getUTCMonth() + 1));
+    } else if (freq === "MONTHLY") {
+      const y = sy + Math.floor((sm + k * interval) / 12);
+      const mo = (sm + k * interval) % 12;
+      if (Date.UTC(y, mo, 1) > stop) break;
+      if (spec.bymonth && !spec.bymonth.includes(mo + 1)) continue;
+      cands = monthDays(y, mo, spec, sd).map((d) => Date.UTC(y, mo, d));
+    } else {
+      const y = sy + k * interval;
+      if (Date.UTC(y, 0, 1) > stop) break;
+      const months = spec.bymonth ? spec.bymonth.map((m) => m - 1) : [sm];
+      for (const mo of months) {
+        const sub = spec.byday || spec.bymonthday ? spec : { ...spec, byday: null, bymonthday: null };
+        for (const d of monthDays(y, mo, sub, sd)) cands.push(Date.UTC(y, mo, d));
+      }
+      cands.sort((a, b) => a - b);
+    }
+    for (const d of cands) {
+      const t = d + tod;
+      if (t < startNaive) continue;
+      if (t > until || t > endNaive || n >= count) return out;
+      n++;
+      out.push(t);
+    }
+    if (n >= count) break;
+  }
+  return out;
+}
+
+// Turns a calendar file into rows: [{key, title, start_utc, end_utc, all_day, location, notes, is_private}].
+function feedRows(text, hubZone, nowMs) {
+  const { evs, calTz } = icsEvents(text);
+  const floatZone = pickZone(calTz, hubZone);
+  const winStart = nowMs - FEED_PAST_DAYS * DAY_MS;
+  const winEnd = nowMs + FEED_AHEAD_DAYS * DAY_MS;
+  const iso = (ms) => new Date(ms).toISOString().slice(0, 19) + "Z";
+  // Changed single dates of a repeating event, so the original date isn't shown as well.
+  const moved = new Map();
+  for (const e of evs) {
+    if (!e.recurrenceId || !e.uid) continue;
+    const t = icsTime(e.recurrenceId, floatZone);
+    if (!t) continue;
+    const key = t.allDay ? "d" + t.naive : "t" + naiveToUtc(t.naive, t.zone);
+    if (!moved.has(e.uid)) moved.set(e.uid, new Set());
+    moved.get(e.uid).add(key);
+  }
+  const rows = [];
+  for (const e of evs) {
+    if (e.status === "CANCELLED") continue;
+    const st = icsTime(e.start, floatZone);
+    if (!st) continue;
+    const zone = st.allDay ? hubZone : st.zone;
+    let durMs = 0;
+    const en = icsTime(e.end, floatZone);
+    if (en) {
+      durMs = st.allDay ? en.naive - st.naive : naiveToUtc(en.naive, en.zone) - naiveToUtc(st.naive, st.zone);
+    } else if (e.duration) durMs = icsDuration(e.duration) || 0;
+    if (st.allDay && durMs < DAY_MS) durMs = DAY_MS;
+    if (durMs < 0) durMs = 0;
+    const endNaive = utcToNaive(winEnd, zone) + DAY_MS;
+    let starts = e.rrule && !e.recurrenceId ? expandRule(st.naive, zone, st.allDay, e.rrule, endNaive) : [st.naive];
+    for (const rd of e.rdates) starts.push(...icsTimeList(rd, zone));
+    const ex = new Set();
+    for (const x of e.exdates) for (const t of icsTimeList(x, zone)) ex.add(st.allDay ? Math.floor(t / DAY_MS) * DAY_MS : t);
+    const skip = moved.get(e.uid);
+    starts = [...new Set(starts)].sort((a, b) => a - b);
+    const title = (e.title || "").slice(0, 200) || "Busy";
+    const base = {
+      title,
+      location: (e.location || "").slice(0, 300),
+      notes: (e.notes || "").slice(0, 1000),
+      is_private: e.cls === "PRIVATE" || e.cls === "CONFIDENTIAL" ? 1 : 0,
+    };
+    for (const s of starts) {
+      if (ex.has(st.allDay ? Math.floor(s / DAY_MS) * DAY_MS : s)) continue;
+      if (!e.recurrenceId && skip) {
+        const key = st.allDay ? "d" + s : "t" + naiveToUtc(s, zone);
+        if (skip.has(key)) continue;
+      }
+      if (st.allDay) {
+        // One all-day row per day, so a three-day camp shows on all three days.
+        const days = Math.min(31, Math.max(1, Math.round(durMs / DAY_MS)));
+        for (let i = 0; i < days; i++) {
+          const dayUtc = naiveToUtc(s + i * DAY_MS, zone);
+          if (dayUtc < winStart - DAY_MS || dayUtc > winEnd) continue;
+          rows.push({ key: (e.uid || title) + "|" + iso(dayUtc), ...base, start_utc: iso(dayUtc), end_utc: null, all_day: 1 });
+        }
+      } else {
+        const su = naiveToUtc(s, zone);
+        if (su + durMs < winStart || su > winEnd) continue;
+        rows.push({ key: (e.uid || title) + "|" + iso(su), ...base, start_utc: iso(su), end_utc: durMs ? iso(su + durMs) : null, all_day: 0 });
+      }
+      if (rows.length >= FEED_MAX_ROWS * 2) break;
+    }
+  }
+  rows.sort((a, b) => (a.start_utc < b.start_utc ? -1 : a.start_utc > b.start_utc ? 1 : 0));
+  // Keep the nearest ones when a calendar has a huge number of events.
+  if (rows.length > FEED_MAX_ROWS) {
+    const nowIso = iso(nowMs - DAY_MS);
+    const ahead = rows.filter((x) => x.start_utc >= nowIso).slice(0, FEED_MAX_ROWS);
+    const room = FEED_MAX_ROWS - ahead.length;
+    const past = room > 0 ? rows.filter((x) => x.start_utc < nowIso).slice(-room) : [];
+    return [...past, ...ahead];
+  }
+  return rows;
+}
+
+function hubZone(tz) {
+  const z = String(tz || "");
+  return z && zoneOk(z) ? z : "America/Chicago";
+}
+
+// Reads one calendar link and brings the stored copy up to date. Only rows that changed are written.
+async function refreshFeed(env, feed, tz) {
+  const now = Date.now();
+  await env.DB.prepare("UPDATE calendar_feeds SET fetched_at = ?2 WHERE id = ?1").bind(feed.id, now).run();
+  const got = await fetchFeedText(feed.url);
+  if (got.error) {
+    await env.DB.prepare("UPDATE calendar_feeds SET status = ?2 WHERE id = ?1").bind(feed.id, got.error).run();
+    return { error: got.error };
+  }
+  let rows;
+  try {
+    rows = feedRows(got.text, hubZone(tz), now);
+  } catch (e) {
+    await env.DB.prepare("UPDATE calendar_feeds SET status = 'not_calendar' WHERE id = ?1").bind(feed.id).run();
+    return { error: "not_calendar" };
+  }
+  const want = new Map();
+  for (const r of rows) {
+    const rid = "fe-" + (await sha(feed.id + "|" + JSON.stringify([r.key, r.title, r.start_utc, r.end_utc, r.all_day, r.location, r.notes, r.is_private]))).slice(0, 24);
+    want.set(rid, r);
+  }
+  const have = new Set((await env.DB.prepare("SELECT id FROM feed_events WHERE feed_id = ?1").bind(feed.id).all()).results.map((x) => x.id));
+  const stmts = [];
+  for (const old of have) if (!want.has(old)) stmts.push(env.DB.prepare("DELETE FROM feed_events WHERE id = ?1").bind(old));
+  for (const [rid, r] of want) {
+    if (have.has(rid)) continue;
+    stmts.push(
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO feed_events(id, feed_id, household_id, title, start_utc, end_utc, all_day, location, notes, is_private) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+      ).bind(rid, feed.id, feed.household_id, r.title, r.start_utc, r.end_utc, r.all_day, r.location, r.notes, r.is_private)
+    );
+  }
+  stmts.push(env.DB.prepare("UPDATE calendar_feeds SET status = '', ok_at = ?2, event_count = ?3 WHERE id = ?1").bind(feed.id, now, want.size));
+  for (let i = 0; i < stmts.length; i += 80) await env.DB.batch(stmts.slice(i, i + 80));
+  return { ok: true, events: want.size };
+}
+
+// Called when the hub's events are read: links not read in the last hour are read again in the background.
+async function refreshDueFeeds(env, household, ctx) {
+  const due = await env.DB.prepare("SELECT id, household_id, url FROM calendar_feeds WHERE household_id = ?1 AND fetched_at < ?2 LIMIT ?3")
+    .bind(household.id, Date.now() - FEED_REFRESH_MS, FEED_MAX)
+    .all();
+  if (!due.results.length) return;
+  const work = (async () => {
+    for (const f of due.results) await refreshFeed(env, f, household.tz);
+  })();
+  if (ctx) ctx.waitUntil(work);
+  else await work;
+}
+
+function feedOut(r, parent) {
+  let source = "";
+  try {
+    source = new URL(r.url).hostname;
+  } catch {}
+  const out = {
+    id: r.id,
+    name: r.name,
+    who: parseList(r.who),
+    source,
+    status: r.status || "",
+    message: feedMessage(r.status),
+    events: String(r.event_count || 0),
+    updated_at: r.ok_at ? new Date(r.ok_at).toISOString() : "",
+    created_at: isoOut(r.created_at),
+  };
+  if (parent) out.url = r.url;
+  return out;
+}
+
+function feedWho(env, hid, raw) {
+  const list = Array.isArray(raw) ? raw.map(String).slice(0, 12) : [];
+  if (!list.length) return Promise.resolve([]);
+  return env.DB.prepare(`SELECT id FROM members WHERE household_id = ?1 AND id IN (${list.map((_, i) => "?" + (i + 2)).join(",")})`)
+    .bind(hid, ...list)
+    .all()
+    .then((r) => r.results.map((x) => x.id));
+}
+
+async function calendars(env, me, request, rest, action, ctx) {
+  const hid = me.household.id;
+  const parent = me.member.role === "parent";
+  const m = request.method;
+  const parentOnly = () => err(403, "parents_only", { message: "Only a parent can change the hub's calendar links." });
+  if (!rest && m === "GET") {
+    const rows = await env.DB.prepare("SELECT * FROM calendar_feeds WHERE household_id = ?1 ORDER BY created_at").bind(hid).all();
+    return json({ calendars: rows.results.map((r) => feedOut(r, parent)), can_edit: parent, max: FEED_MAX });
+  }
+  if (!rest && m === "POST") {
+    if (!parent) return parentOnly();
+    const b = await body(request);
+    const url = cleanFeedUrl(b.url);
+    if (!url) return err(400, "bad_link", { message: "Paste the calendar's iCal link. It starts with https:// or webcal://." });
+    const name = cleanName(b.name) || "Calendar";
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM calendar_feeds WHERE household_id = ?1").bind(hid).first();
+    if (count.n >= FEED_MAX) return err(409, "too_many_calendars", { message: `A hub can show up to ${FEED_MAX} calendar links.` });
+    const dup = await env.DB.prepare("SELECT id FROM calendar_feeds WHERE household_id = ?1 AND url = ?2").bind(hid, url).first();
+    if (dup) return err(409, "already_added", { message: "That calendar is already on the hub." });
+    if (await limited(env, "feedadd:" + hid, 20, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+    const got = await fetchFeedText(url);
+    if (got.error) return err(400, got.error, { message: feedMessage(got.error) });
+    const fid = id("cal");
+    const who = await feedWho(env, hid, b.who);
+    await env.DB.prepare("INSERT INTO calendar_feeds(id, household_id, name, url, who, created_by) VALUES (?1,?2,?3,?4,?5,?6)")
+      .bind(fid, hid, name, url, JSON.stringify(who), me.member.id)
+      .run();
+    const res = await refreshFeed(env, { id: fid, household_id: hid, url }, me.household.tz);
+    const r = await env.DB.prepare("SELECT * FROM calendar_feeds WHERE id = ?1").bind(fid).first();
+    return json({ ok: !res.error, calendar: feedOut(r, true) });
+  }
+  if (!rest) return err(405, "method_not_allowed");
+  const r = await env.DB.prepare("SELECT * FROM calendar_feeds WHERE id = ?1 AND household_id = ?2").bind(rest, hid).first();
+  if (!r) return err(404, "not_found");
+  if (action === "refresh" && m === "POST") {
+    if (!parent) return parentOnly();
+    if (await limited(env, "feedrefresh:" + hid, 30, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+    await refreshFeed(env, r, me.household.tz);
+    const r2 = await env.DB.prepare("SELECT * FROM calendar_feeds WHERE id = ?1").bind(rest).first();
+    return json({ ok: !r2.status, calendar: feedOut(r2, true) });
+  }
+  if (action) return err(404, "not_found");
+  if (m === "PATCH" || m === "PUT") {
+    if (!parent) return parentOnly();
+    const b = await body(request);
+    const name = b.name !== undefined ? cleanName(b.name) || r.name : r.name;
+    const who = b.who !== undefined ? JSON.stringify(await feedWho(env, hid, b.who)) : r.who;
+    await env.DB.prepare("UPDATE calendar_feeds SET name = ?2, who = ?3 WHERE id = ?1").bind(rest, name, who).run();
+    const r2 = await env.DB.prepare("SELECT * FROM calendar_feeds WHERE id = ?1").bind(rest).first();
+    return json({ ok: true, calendar: feedOut(r2, true) });
+  }
+  if (m === "DELETE") {
+    if (!parent) return parentOnly();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM feed_events WHERE feed_id = ?1").bind(rest),
+      env.DB.prepare("DELETE FROM calendar_feeds WHERE id = ?1").bind(rest),
+    ]);
+    return json({ ok: true });
+  }
+  return err(405, "method_not_allowed");
+}
+
+function feedEventOut(r) {
+  return {
+    hub_id: r.id,
+    id: r.id,
+    title: r.title,
+    start_utc: r.start_utc,
+    end_utc: r.end_utc || "",
+    all_day: !!r.all_day,
+    who: parseList(r.feed_who),
+    location: r.location || "",
+    notes: r.notes || "",
+    is_private: !!r.is_private,
+    repeat_rule: "",
+    calendar: r.feed_name,
+    calendar_id: r.feed_id,
+    read_only: true,
+  };
+}
+
 // ---------- moving a hub between servers ----------
 
 // Tables that hold a hub, in the order they are written. member-keyed tables are filtered by the hub's members.
@@ -942,6 +1599,7 @@ const HUB_TABLES = {
   events: { by: "household" },
   tasks: { by: "household" },
   meals: { by: "household" },
+  calendar_feeds: { by: "household" },
 };
 const COLUMNS = {
   households: ["id", "hub_code", "name", "tz", "allowed_methods", "created_at"],
@@ -953,6 +1611,7 @@ const COLUMNS = {
   events: ["id", "household_id", "title", "start_utc", "end_utc", "all_day", "who", "location", "notes", "is_private", "repeat_rule", "created_by", "created_at"],
   tasks: ["id", "household_id", "title", "who", "repeat", "done_day", "streak", "due_day", "created_day"],
   meals: ["household_id", "day", "meal", "text"],
+  calendar_feeds: ["id", "household_id", "name", "url", "who", "created_by", "created_at"],
 };
 
 // forMove keeps sign-ins (session hashes, sign-in identities) so every device keeps working on the new server.
@@ -983,6 +1642,8 @@ async function deleteHubRows(env, hid) {
     env.DB.prepare("DELETE FROM tasks WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM meals WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM export_links WHERE household_id = ?1").bind(hid),
+    env.DB.prepare("DELETE FROM feed_events WHERE household_id = ?1").bind(hid),
+    env.DB.prepare("DELETE FROM calendar_feeds WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM members WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM households WHERE id = ?1").bind(hid),
   ]);
@@ -1012,6 +1673,11 @@ async function importHub(env, request, hosted) {
     for (const row of d[t] || []) {
       if (HUB_TABLES[t].by === "household" && row.household_id !== hid) continue;
       if (HUB_TABLES[t].by === "member" && !memberIds.has(row.member_id)) continue;
+      if (t === "calendar_feeds") {
+        const link = cleanFeedUrl(row.url);
+        if (link) ins(t, { ...row, url: link });
+        continue;
+      }
       ins(t, row);
     }
   }
@@ -1098,7 +1764,7 @@ function eventOut(r) {
   };
 }
 
-async function events(env, me, request, url, rest) {
+async function events(env, me, request, url, rest, ctx) {
   const hh = me.household.id;
   const m = request.method;
   if (!rest && m === "GET") {
@@ -1109,7 +1775,13 @@ async function events(env, me, request, url, rest) {
     )
       .bind(hh, from, to)
       .all();
-    return json({ events: rows.results.map(eventOut) });
+    await refreshDueFeeds(env, me.household, ctx);
+    const fr = await env.DB.prepare(
+      "SELECT fe.*, cf.who AS feed_who, cf.name AS feed_name FROM feed_events fe JOIN calendar_feeds cf ON cf.id = fe.feed_id WHERE fe.household_id = ?1 AND fe.start_utc >= ?2 AND fe.start_utc <= ?3 ORDER BY fe.start_utc LIMIT 3000"
+    )
+      .bind(hh, from, to)
+      .all();
+    return json({ events: rows.results.map(eventOut).concat(fr.results.map(feedEventOut)) });
   }
   if (!rest && m === "POST") {
     const b = await body(request);
@@ -1136,6 +1808,9 @@ async function events(env, me, request, url, rest) {
       .run();
     const r = await env.DB.prepare("SELECT * FROM events WHERE id = ?1").bind(eid).first();
     return json({ ok: true, event: eventOut(r) });
+  }
+  if (rest && rest.startsWith("fe-")) {
+    return err(403, "read_only", { message: "This comes from a calendar link. Change it in the calendar it came from." });
   }
   if (rest) {
     const r = await env.DB.prepare("SELECT * FROM events WHERE id = ?1 AND household_id = ?2").bind(rest, hh).first();
@@ -1610,6 +2285,7 @@ export default {
     try {
       if (path === "/" || path === "/v1/health") return json({ ok: true, service: "oikosly-api", mode: hosted ? "test" : "own" });
       await ensureHubCodes(env, hosted);
+      await ensureFeeds(env);
       if (hosted && path === "/v1/registry" && method === "POST") return registryAdd(env, request);
       if (path === "/v1/config" && method === "GET") return config(env, hosted);
       if (path === "/v1/households" && method === "POST") return createHousehold(env, request, hosted);
@@ -1683,7 +2359,9 @@ export default {
       if (mm && method === "POST") return decide(env, me, mm[1], request);
 
       mm = path.match(/^\/api\/events(?:\/([\w-]+))?$/);
-      if (mm) return events(env, me, request, url, mm[1]);
+      if (mm) return events(env, me, request, url, mm[1], ctx);
+      mm = path.match(/^\/v1\/calendars(?:\/([\w-]+))?(?:\/(refresh))?$/);
+      if (mm) return calendars(env, me, request, mm[1], mm[2], ctx);
       mm = path.match(/^\/api\/tasks(?:\/([\w-]+))?$/);
       if (mm) return tasks(env, me, request, mm[1]);
       if (path === "/api/meals") return meals(env, me, request, url);
