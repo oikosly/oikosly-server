@@ -51,6 +51,8 @@
 // An hourly cron emails ADMIN_EMAIL when a test hub runs out. Email uses the SEND binding (send_email),
 // which on the free plan can only send to a verified address, which is all this needs.
 //
+// v3 sign-in (Dec 11, 2026): account first, parent invites, kid numbers, TV codes, devices. See "v3 sign-in" below.
+//
 // Sessions: the app sends "Authorization: Bearer <token>" (or Cookie: hub_session=<token>).
 // Only a SHA-256 of each token is stored.
 
@@ -254,7 +256,7 @@ async function flowPut(env, kind, key, memberId = null, nonce = null) {
   await ensureAccess(env);
   const now = Math.floor(Date.now() / 1000);
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM access_flows WHERE created_at < ?1").bind(now - ACCESS_TTL),
+    env.DB.prepare("DELETE FROM access_flows WHERE created_at < ?1").bind(now - FLOW_MAX_TTL),
     env.DB.prepare("INSERT INTO access_flows(key_hash, kind, member_id, nonce, created_at) VALUES (?1, ?2, ?3, ?4, ?5)").bind(
       await sha(kind + ":" + key),
       kind,
@@ -266,13 +268,13 @@ async function flowPut(env, kind, key, memberId = null, nonce = null) {
 }
 
 // Uses up a ticket, state or code. Returns its row, or null when it's unknown, used, or older than 5 minutes.
-async function flowTake(env, kind, key) {
+async function flowTake(env, kind, key, ttl = ACCESS_TTL) {
   if (!key) return null;
   await ensureAccess(env);
   const row = await env.DB.prepare("DELETE FROM access_flows WHERE key_hash = ?1 AND kind = ?2 RETURNING member_id, nonce, created_at")
     .bind(await sha(kind + ":" + key), kind)
     .first();
-  if (!row || row.created_at < Math.floor(Date.now() / 1000) - ACCESS_TTL) return null;
+  if (!row || row.created_at < Math.floor(Date.now() / 1000) - ttl) return null;
   return row;
 }
 
@@ -355,25 +357,15 @@ async function accessCallback(env, url) {
 
   if (st.member_id) {
     // Adding Access sign-in for a parent who started this from the app.
-    const m = await env.DB.prepare("SELECT id FROM members WHERE id = ?1 AND status = 'active' AND role = 'parent'").bind(st.member_id).first();
+    const m = await env.DB.prepare("SELECT id, household_id FROM members WHERE id = ?1 AND status = 'active'").bind(st.member_id).first();
     if (!m) return toApp({ error: "expired" });
-    const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'cloudflare_access' AND subject = ?1").bind(email).first();
-    if (taken && taken.member_id !== m.id) return toApp({ error: "email_in_use" });
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM identities WHERE provider = 'cloudflare_access' AND member_id = ?1").bind(m.id),
-      env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'cloudflare_access', ?3, ?3)").bind(id("id"), m.id, email),
-    ]);
+    if (!(await linkAccount(env, m.id, m.household_id, { provider: "cloudflare_access", subject: email, email }))) return toApp({ error: "email_in_use" });
     return toApp({ linked: "1" });
   }
 
-  const row = await env.DB.prepare(
-    "SELECT m.id FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'cloudflare_access' AND i.subject = ?1 AND m.status = 'active'"
-  )
-    .bind(email)
-    .first();
-  if (!row) return toApp({ error: "not_linked" });
+  // Signing in: the app swaps this one-time code for a session (or a hub picker, or an account ticket).
   const pickup = newToken();
-  await flowPut(env, "pickup", pickup, row.id);
+  await flowPut(env, "pickup", pickup, null, JSON.stringify({ provider: "cloudflare_access", subject: email, email }));
   return toApp({ code: pickup });
 }
 
@@ -381,17 +373,19 @@ async function accessCallback(env, url) {
 async function accessExchange(env, request, hosted) {
   const b = await body(request);
   const f = await flowTake(env, "pickup", String(b.code || ""));
-  const m = f ? await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND status = 'active'").bind(f.member_id).first() : null;
-  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
-  if (!hh) return err(404, "code_not_found", { message: "That sign-in took too long. Try again." });
-  const token = await startSession(env, m.id, request);
-  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+  let a = null;
+  try {
+    a = f && f.nonce ? JSON.parse(f.nonce) : null;
+  } catch {}
+  if (!a || a.provider !== "cloudflare_access" || !a.subject) return err(404, "code_not_found", { message: "That sign-in took too long. Try again." });
+  return accountSignIn(env, request, hosted, "cloudflare_access", a.subject, a.email, b);
 }
 
 // POST /v1/access/ticket: a parent gets a one-time ticket to add Access sign-in for themselves.
 async function accessTicket(env, me) {
   if (!accessConf(env)) return err(404, "not_set_up", { message: "Cloudflare Access isn't set up on this hub's server yet." });
-  if (me.member.role !== "parent") return err(403, "parents_only", { message: "Only parents can sign in with Cloudflare Access." });
+  const no = mayLink(me);
+  if (no) return no;
   const ticket = newToken();
   await flowPut(env, "ticket", ticket, me.member.id);
   return json({ ok: true, ticket });
@@ -403,6 +397,8 @@ async function accessStatus(env, me) {
 }
 
 async function accessUnlink(env, me) {
+  const no = await keepsAdmin(env, me, "cloudflare_access");
+  if (no) return no;
   await env.DB.prepare("DELETE FROM identities WHERE provider = 'cloudflare_access' AND member_id = ?1").bind(me.member.id).run();
   return json({ ok: true });
 }
@@ -474,39 +470,22 @@ async function appleSignIn(env, request, hosted) {
   const b = await body(request);
   const claims = await appleClaims(env, b);
   if (!claims) return err(401, "apple_failed", { message: "Sign in with Apple didn't work. Try again." });
-  const m = await env.DB.prepare(
-    "SELECT m.* FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'apple' AND i.subject = ?1 AND m.status = 'active'"
-  )
-    .bind(String(claims.sub))
-    .first();
-  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
-  if (hh && !hh.allowed_methods.includes("apple")) return err(403, "apple_off", { message: APPLE_OFF });
-  if (!hh) {
-    return err(404, "apple_not_linked", {
-      message: "This Apple Account isn't linked to anyone in a hub yet. Join with a code first, then link Sign in with Apple in Settings.",
-    });
-  }
-  const token = await startSession(env, m.id, request);
-  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+  return accountSignIn(env, request, hosted, "apple", String(claims.sub), claims.email ? String(claims.email).slice(0, 200) : null, b);
 }
 
 // POST /v1/apple {identity_token, nonce}: links the signed-in person's Apple Account.
 async function appleLink(env, me, request) {
   if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
   if (!me.household.allowed_methods.includes("apple")) return err(403, "apple_off", { message: APPLE_OFF });
+  const no = mayLink(me);
+  if (no) return no;
   const b = await body(request);
   const claims = await appleClaims(env, b);
   if (!claims) return err(401, "apple_failed", { message: "Sign in with Apple didn't work. Try again." });
-  const sub = String(claims.sub);
-  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'apple' AND subject = ?1").bind(sub).first();
-  if (taken && taken.member_id !== me.member.id) {
+  const email = claims.email ? String(claims.email).slice(0, 200) : null;
+  if (!(await linkAccount(env, me.member.id, me.household.id, { provider: "apple", subject: String(claims.sub), email }))) {
     return err(409, "apple_in_use", { message: "That Apple Account is already linked to someone else here." });
   }
-  const email = claims.email ? String(claims.email).slice(0, 200) : null;
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM identities WHERE provider = 'apple' AND member_id = ?1").bind(me.member.id),
-    env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'apple', ?3, ?4)").bind(id("id"), me.member.id, sub, email),
-  ]);
   return json({ ok: true, linked: true, email });
 }
 
@@ -516,6 +495,8 @@ async function appleStatus(env, me) {
 }
 
 async function appleUnlink(env, me) {
+  const no = await keepsAdmin(env, me, "apple");
+  if (no) return no;
   await env.DB.prepare("DELETE FROM identities WHERE provider = 'apple' AND member_id = ?1").bind(me.member.id).run();
   return json({ ok: true });
 }
@@ -591,39 +572,23 @@ async function googleSignIn(env, request, hosted) {
   const b = await body(request);
   const claims = await googleClaims(env, b);
   if (!claims) return err(401, "google_failed", { message: GOOGLE_FAILED });
-  const m = await env.DB.prepare(
-    "SELECT m.* FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'google' AND i.subject = ?1 AND m.status = 'active'"
-  )
-    .bind(String(claims.sub))
-    .first();
-  const hh = m ? await loadHousehold(env, m.household_id, hosted) : null;
-  if (hh && !hh.allowed_methods.includes("google")) return err(403, "google_off", { message: GOOGLE_OFF });
-  if (!hh) {
-    return err(404, "google_not_linked", {
-      message: "This Google account isn't linked to anyone in a hub yet. Join with a code first, then link Google in Settings.",
-    });
-  }
-  const token = await startSession(env, m.id, request);
-  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+  const email = claims.email && claims.email_verified !== false ? String(claims.email).slice(0, 200) : null;
+  return accountSignIn(env, request, hosted, "google", String(claims.sub), email, b);
 }
 
 // POST /v1/google {id_token, nonce}: links the signed-in person's Google account.
 async function googleLink(env, me, request) {
   if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
   if (!me.household.allowed_methods.includes("google")) return err(403, "google_off", { message: GOOGLE_OFF });
+  const no = mayLink(me);
+  if (no) return no;
   const b = await body(request);
   const claims = await googleClaims(env, b);
   if (!claims) return err(401, "google_failed", { message: GOOGLE_FAILED });
-  const sub = String(claims.sub);
-  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'google' AND subject = ?1").bind(sub).first();
-  if (taken && taken.member_id !== me.member.id) {
+  const email = claims.email && claims.email_verified !== false ? String(claims.email).slice(0, 200) : null;
+  if (!(await linkAccount(env, me.member.id, me.household.id, { provider: "google", subject: String(claims.sub), email }))) {
     return err(409, "google_in_use", { message: "That Google account is already linked to someone else here." });
   }
-  const email = claims.email && claims.email_verified !== false ? String(claims.email).slice(0, 200) : null;
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM identities WHERE provider = 'google' AND member_id = ?1").bind(me.member.id),
-    env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, 'google', ?3, ?4)").bind(id("id"), me.member.id, sub, email),
-  ]);
   return json({ ok: true, linked: true, email });
 }
 
@@ -633,6 +598,8 @@ async function googleStatus(env, me) {
 }
 
 async function googleUnlink(env, me) {
+  const no = await keepsAdmin(env, me, "google");
+  if (no) return no;
   await env.DB.prepare("DELETE FROM identities WHERE provider = 'google' AND member_id = ?1").bind(me.member.id).run();
   return json({ ok: true });
 }
@@ -773,6 +740,8 @@ async function passkeyVerify(pub, authData, clientRaw, sigDer) {
 // POST /v1/passkey/options: a challenge for making a passkey for the signed-in person.
 async function passkeyOptions(env, me) {
   if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  const no = mayLink(me);
+  if (no) return no;
   if (!me.household.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
   const challenge = newToken();
   await flowPut(env, "pk_reg", challenge, me.member.id);
@@ -782,6 +751,8 @@ async function passkeyOptions(env, me) {
 // POST /v1/passkeys {challenge, credential_id, client_data_json, attestation_object}: saves a new passkey.
 async function passkeyAdd(env, me, request) {
   if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
+  const no = mayLink(me);
+  if (no) return no;
   if (!me.household.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
   const b = await body(request);
   const bad = () => err(400, "passkey_failed", { message: "The passkey couldn't be saved. Try again." });
@@ -798,7 +769,11 @@ async function passkeyAdd(env, me, request) {
   if (!ad) return bad();
   const credId = b64urlOf(ad.credId);
   if (b.credential_id && String(b.credential_id) !== credId) return bad();
-  const taken = await env.DB.prepare("SELECT member_id FROM identities WHERE provider = 'passkey' AND subject = ?1").bind(credId).first();
+  const taken = await env.DB.prepare(
+    "SELECT i.member_id FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = 'passkey' AND i.subject = ?1 AND m.household_id = ?2 AND m.status != 'removed'"
+  )
+    .bind(credId, me.household.id)
+    .first();
   if (taken && taken.member_id !== me.member.id) return bad();
   const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM identities WHERE provider = 'passkey' AND member_id = ?1").bind(me.member.id).first();
   if (!taken && n.n >= PASSKEY_MAX) return err(409, "too_many_passkeys", { message: "You have " + PASSKEY_MAX + " passkeys already. Remove one first." });
@@ -816,6 +791,8 @@ async function passkeyList(env, me) {
 }
 
 async function passkeyRemove(env, me, pid) {
+  const no = await keepsAdmin(env, me, "passkey", pid);
+  if (no) return no;
   await env.DB.prepare("DELETE FROM identities WHERE id = ?1 AND provider = 'passkey' AND member_id = ?2").bind(pid, me.member.id).run();
   return passkeyList(env, me);
 }
@@ -850,14 +827,9 @@ async function passkeySignIn(env, request, hosted) {
   )
     .bind(String(b.credential_id || ""))
     .first();
-  if (!row) return err(404, "passkey_not_found", { message: "This passkey isn't for anyone in this hub. Join with a code first, then add a passkey in Settings." });
+  if (!row) return err(404, "passkey_not_found", { message: "This passkey isn't for anyone in a hub here. Sign in another way, then add a passkey in Settings." });
   if (!(await passkeyVerify(row.pub, authData, clientRaw, sig))) return failed();
-  const hh = await loadHousehold(env, row.household_id, hosted);
-  if (!hh) return failed();
-  if (!hh.allowed_methods.includes("passkey")) return err(403, "passkey_off", { message: PASSKEY_OFF });
-  const { pub, ...m } = row;
-  const token = await startSession(env, m.id, request);
-  return json({ ok: true, token, pending: false, linked: true, member: memberOut(m), household: hh });
+  return accountSignIn(env, request, hosted, "passkey", String(b.credential_id), row.pub, b);
 }
 
 // ---------- iCloud: taking access away from removed people ----------
@@ -968,15 +940,17 @@ async function registerHere(env, hid, storage) {
 }
 
 // A hub on a family's own server tells the Oikosly registry its ID, name and the date it was made. Nothing else.
-async function reportHub(env, hid) {
+async function reportHub(env, hid, origin = "") {
   const code = await hubCodeFor(env, hid);
   const h = await env.DB.prepare("SELECT name, created_at FROM households WHERE id = ?1").bind(hid).first();
   if (!code || !h) return false;
+  // Where the hub lives, so a hub link (oikosly.com/h/OIK-...) can find a family's own server. Not for iCloud.
+  const server = OWN_KIND === "own" && /^https:\/\/[a-z0-9.-]+$/i.test(origin) ? origin : null;
   try {
     const r = await fetch(REGISTRY_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ hub_code: code, name: h.name, created_at: isoOut(h.created_at), storage: OWN_KIND }),
+      body: JSON.stringify({ hub_code: code, name: h.name, created_at: isoOut(h.created_at), storage: OWN_KIND, server }),
       signal: AbortSignal.timeout(4000),
     });
     if (!r.ok) return false;
@@ -1000,19 +974,31 @@ async function registryAdd(env, request) {
   const ms = Date.parse(String(b.created_at || ""));
   const created = Number.isFinite(ms) && ms > Date.UTC(2026, 0, 1) && ms < Date.now() + DAY_MS ? sqlTime(ms) : sqlTime(Date.now());
   const storage = b.storage === "icloud" ? "icloud" : "own";
+  let server = null;
+  if (storage === "own" && b.server) {
+    try {
+      const u = new URL(String(b.server));
+      if (u.protocol === "https:" && !u.port && u.pathname === "/" && !HOSTED_HOSTS.includes(u.hostname)) server = u.origin;
+    } catch {}
+  }
+  // A hub that already says where it lives keeps that address unless the new report comes from the same place.
+  const had = await env.DB.prepare("SELECT storage, server FROM hub_registry WHERE hub_code = ?1").bind(code).first();
+  if (had && had.storage === "test") return err(409, "hub_code_taken");
   await env.DB.prepare(
-    `INSERT INTO hub_registry(hub_code, name, created_at, storage) VALUES (?1, ?2, ?3, ?4)
-     ON CONFLICT(hub_code) DO UPDATE SET name = excluded.name, storage = excluded.storage, last_seen = datetime('now')`
+    `INSERT INTO hub_registry(hub_code, name, created_at, storage, server) VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(hub_code) DO UPDATE SET name = excluded.name, storage = excluded.storage, server = excluded.server, last_seen = datetime('now')`
   )
-    .bind(code, name, created, storage)
+    .bind(code, name, created, storage, server)
     .run();
   return json({ ok: true });
 }
 
-async function startSession(env, memberId, request) {
+// opts.kind: "app" (phones, iPads) or "tv" (only ever made by a code from a phone or iPad). opts.name: the device's name.
+async function startSession(env, memberId, request, opts = {}) {
   const token = newToken();
-  await env.DB.prepare("INSERT INTO sessions(token_hash, member_id, device, last_seen) VALUES (?1, ?2, ?3, datetime('now'))")
-    .bind(await sha(token), memberId, deviceFrom(request))
+  const name = cleanName(opts.name || request.headers.get("x-oikosly-device-name") || "") || null;
+  await env.DB.prepare("INSERT INTO sessions(token_hash, member_id, device, last_seen, kind, name) VALUES (?1, ?2, ?3, datetime('now'), ?4, ?5)")
+    .bind(await sha(token), memberId, deviceFrom(request), opts.kind === "tv" ? "tv" : "app", name)
     .run();
   return token;
 }
@@ -1060,7 +1046,8 @@ async function whoami(env, request, hosted) {
   if (!t) return null;
   const h = await sha(t);
   const row = await env.DB.prepare(
-    `SELECT m.id, m.household_id, m.name, m.role, m.is_owner, m.status, m.color,
+    `SELECT m.id, m.household_id, m.name, m.role, m.is_owner, m.status, m.color, m.teen, m.may_link, m.remove_at,
+            s.kind AS s_kind, s.last_seen AS s_seen,
             hh.name AS hh_name, hh.tz AS hh_tz, hh.allowed_methods AS hh_methods, hh.expires_at AS hh_expires,
             hh.hub_code AS hh_code, hh.registered AS hh_registered
        FROM sessions s JOIN members m ON m.id = s.member_id JOIN households hh ON hh.id = m.household_id
@@ -1069,10 +1056,31 @@ async function whoami(env, request, hosted) {
     .bind(h)
     .first();
   if (!row || row.status === "removed") return null;
-  await env.DB.prepare("UPDATE sessions SET last_seen = datetime('now') WHERE token_hash = ?1").bind(h).run();
+  if (removalDue(row)) {
+    await finishDueRemovals(env, row.household_id);
+    return null;
+  }
+  // A TV nobody has used for 90 days signs in again.
+  if (row.s_kind === "tv" && parseSql(row.s_seen) < Date.now() - TV_IDLE_DAYS * DAY_MS) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?1").bind(h).run();
+    return null;
+  }
+  // last_seen is kept to the minute, so a busy app doesn't write on every request.
+  if (!(parseSql(row.s_seen) > Date.now() - 60e3)) await env.DB.prepare("UPDATE sessions SET last_seen = datetime('now') WHERE token_hash = ?1").bind(h).run();
   return {
     tokenHash: h,
-    member: { id: row.id, name: row.name, role: row.role, is_owner: !!row.is_owner, status: row.status, color: row.color || "" },
+    kind: row.s_kind || "app",
+    member: {
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      is_owner: !!row.is_owner,
+      status: row.status,
+      color: row.color || "",
+      teen: !!row.teen,
+      may_link: !!row.may_link,
+      removing_at: row.remove_at ? isoOut(row.remove_at) : null,
+    },
     household: hhOut(
       { id: row.household_id, hub_code: row.hh_code || (await hubCodeFor(env, row.household_id)), name: row.hh_name, tz: row.hh_tz, allowed_methods: row.hh_methods, expires_at: row.hh_expires },
       hosted
@@ -1132,10 +1140,682 @@ function useCodeStmts(env, sc, householdId, kind) {
   ];
 }
 
+// ---------- v3 sign-in (Dec 11, 2026) ----------
+// Account first: a person signs in with Apple, Google, an emailed code (Cloudflare Access, not in iCloud) or a
+// passkey before they create or join a hub, and the same sign-in opens every hub they belong to. Sign-ins are kept
+// in each hub. On the test server one sign-in can be in several hubs, so signing in can end in a hub picker.
+//
+//   Signing in with an account that isn't in any hub here returns an account_ticket (30 minutes, one use). The app
+//   passes it to POST /v1/households (create a hub) or POST /v1/join (with a parent's invite code) to link it.
+//   POST /v1/auth/pick {account_ticket, household_id}     choose a hub when one sign-in is in several here
+//
+// Parents: every parent has the same admin. Admin needs two ways in: two sign-ins, or one sign-in plus a recovery
+// code. A parent who joined with a code sees the hub right away; admin unlocks once they add a sign-in.
+//   POST /v1/invites {name}                 8-letter code for a new parent, one use, 7 days; every parent is alerted
+//   DELETE /v1/members/:id (a parent)       takes effect after 3 days; POST /v1/members/:id/keep undoes it
+//   POST /v1/members/:id/restore            8-letter code that signs that person back in (one use, 24 hours)
+//   GET  /v1/alerts                         parents: invites used, removals, locked kid numbers, restores
+//
+// Kids: a parent adds a kid by name and the server makes the kid's 6-digit number (shown once, kept hashed).
+//   POST /v1/kids {name, teen?, until?}     until: "1d", "7d", "30d", "90d", a date (YYYY-MM-DD) or none
+//   POST /v1/members/:id/number {until?}    a new number (the old one stops working)
+//   POST /v1/members/:id/unlock             after 10 wrong tries a number locks until a parent unlocks it
+//   PATCH /v1/members/:id                   also takes teen, may_link, kid_email (13+ only), number_off, until
+//   GET  /v1/hubs/:hub_code/people          the names on the hub link's sign-in screen (kids with a number)
+//   POST /v1/auth/number {hub_code, member_id, number}     a kid signs in with their number
+//   POST /v1/me/number-off                  a kid who has added a sign-in turns their own number off
+//
+// Devices: every sign-in is a device with a name. TVs are signed in by a phone or iPad and never get admin.
+//   POST /v1/tv/code {tv_name}              signed in on a phone or iPad (kids too): one-use code, 10 minutes
+//   POST /v1/join {code}                    with that code, on the TV: signs the TV in as that person
+//   GET  /v1/devices, DELETE /v1/devices/:id   admin sees everyone's devices; others see their own
+//   A TV nobody has used for 90 days has to be signed in again.
+//
+// Directory: GET /v1/directory/:hub_code (test server only) says where a hub lives (test server, a family's own
+// server address, or iCloud). It keeps the hub's ID, name, date made and where it lives, never people or emails.
+
+const ACCT_TTL = 1800;
+const FLOW_MAX_TTL = 3600;
+const INVITE_DAYS = 7;
+const RESTORE_HOURS = 24;
+const TV_CODE_MINUTES = 10;
+const TV_IDLE_DAYS = 90;
+const PARENT_REMOVE_DAYS = 3;
+const ACCOUNT_PROVIDERS = ["apple", "google", "passkey", "cloudflare_access", "microsoft"];
+const PIN_SOFT_MISSES = 5;
+const PIN_LOCK_MISSES = 10;
+
+let v3Ready = false;
+async function ensureV3(env, hosted) {
+  if (v3Ready) return;
+  const colsOf = async (t) => (await env.DB.prepare(`PRAGMA table_info(${t})`).all()).results.map((r) => r.name);
+  const add = async (t, have, col, def) => {
+    if (!have.includes(col)) await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${col} ${def}`).run();
+  };
+  const m = await colsOf("members");
+  for (const [c, d] of [
+    ["pin_hash", "TEXT"],
+    ["pin_salt", "TEXT"],
+    ["pin_until", "TEXT"],
+    ["pin_off", "INTEGER NOT NULL DEFAULT 0"],
+    ["pin_misses", "INTEGER NOT NULL DEFAULT 0"],
+    ["pin_wait_until", "INTEGER NOT NULL DEFAULT 0"],
+    ["pin_locked", "INTEGER NOT NULL DEFAULT 0"],
+    ["teen", "INTEGER NOT NULL DEFAULT 0"],
+    ["may_link", "INTEGER NOT NULL DEFAULT 0"],
+    ["kid_email", "TEXT"],
+    ["remove_at", "TEXT"],
+    ["remove_by", "TEXT"],
+  ])
+    await add("members", m, c, d);
+  const s = await colsOf("sessions");
+  await add("sessions", s, "kind", "TEXT NOT NULL DEFAULT 'app'");
+  await add("sessions", s, "name", "TEXT");
+  const j = await colsOf("join_codes");
+  await add("join_codes", j, "purpose", "TEXT");
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL, about TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
+  ).run();
+  if (hosted) {
+    // The test server holds many hubs, and one sign-in can be in several of them: one row per person per hub.
+    const t = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'identities'").first();
+    if (t && /UNIQUE\s*\(\s*provider\s*,\s*subject\s*\)/i.test(t.sql)) {
+      await env.DB.batch([
+        env.DB.prepare(
+          "CREATE TABLE identities_v3 (id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, provider TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(provider, subject, member_id))"
+        ),
+        env.DB.prepare("INSERT INTO identities_v3(id, member_id, provider, subject, email, created_at) SELECT id, member_id, provider, subject, email, created_at FROM identities"),
+        env.DB.prepare("DROP TABLE identities"),
+        env.DB.prepare("ALTER TABLE identities_v3 RENAME TO identities"),
+      ]);
+    }
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS identities_subject ON identities(provider, subject)").run();
+    await ensureHubCodes(env, true);
+    const r = await colsOf("hub_registry");
+    if (r.length) await add("hub_registry", r, "server", "TEXT");
+  }
+  v3Ready = true;
+}
+
+// ----- account tickets -----
+
+async function accountTicket(env, provider, subject, email) {
+  const t = newToken();
+  await flowPut(env, "acct", t, null, JSON.stringify({ provider, subject: String(subject), email: email || null }));
+  return t;
+}
+
+async function takeAccount(env, ticket) {
+  const f = await flowTake(env, "acct", String(ticket || ""), ACCT_TTL);
+  if (!f) return null;
+  try {
+    const a = JSON.parse(f.nonce);
+    return a && ACCOUNT_PROVIDERS.includes(a.provider) && a.subject ? a : null;
+  } catch {
+    return null;
+  }
+}
+
+// Links an account sign-in to a member. One person per sign-in in each hub.
+async function linkAccount(env, memberId, householdId, a) {
+  const taken = await env.DB.prepare(
+    "SELECT i.member_id FROM identities i JOIN members m ON m.id = i.member_id WHERE i.provider = ?1 AND i.subject = ?2 AND m.household_id = ?3 AND m.status != 'removed'"
+  )
+    .bind(a.provider, a.subject, householdId)
+    .first();
+  if (taken && taken.member_id !== memberId) return false;
+  if (taken) return true;
+  const stmts = [];
+  if (a.provider !== "passkey") stmts.push(env.DB.prepare("DELETE FROM identities WHERE provider = ?1 AND member_id = ?2").bind(a.provider, memberId));
+  stmts.push(
+    env.DB.prepare("INSERT INTO identities(id, member_id, provider, subject, email) VALUES (?1, ?2, ?3, ?4, ?5)").bind(id("id"), memberId, a.provider, a.subject, a.email || null)
+  );
+  await env.DB.batch(stmts);
+  return true;
+}
+
+const METHOD_OF = { apple: "apple", google: "google", passkey: "passkey", cloudflare_access: "cloudflare_access", microsoft: "microsoft" };
+
+// Every hub here that this sign-in opens (people who are active and whose family allows the method).
+async function hubsFor(env, provider, subject, hosted) {
+  const rows = (
+    await env.DB.prepare(
+      `SELECT m.*, i.email AS acct_email FROM identities i JOIN members m ON m.id = i.member_id
+        WHERE i.provider = ?1 AND i.subject = ?2 AND m.status = 'active' ORDER BY m.created_at`
+    )
+      .bind(provider, String(subject))
+      .all()
+  ).results;
+  const out = [];
+  let off = 0;
+  for (const m of rows) {
+    if (removalDue(m)) continue;
+    const hh = await loadHousehold(env, m.household_id, hosted);
+    if (!hh) continue;
+    if (!hh.allowed_methods.includes(METHOD_OF[provider])) {
+      off++;
+      continue;
+    }
+    out.push({ m, hh });
+  }
+  return { list: out, off };
+}
+
+const OFF_MESSAGES = { apple: APPLE_OFF, google: GOOGLE_OFF, passkey: PASSKEY_OFF };
+
+// The end of every account sign-in: one hub signs straight in, several ask which, none hands back a ticket.
+async function accountSignIn(env, request, hosted, provider, subject, email, b = {}) {
+  const { list, off } = await hubsFor(env, provider, subject, hosted);
+  if (!list.length) {
+    if (off) return err(403, provider + "_off", { message: OFF_MESSAGES[provider] || "Your family hasn't switched on this sign-in." });
+    const ticket = await accountTicket(env, provider, subject, email);
+    return err(404, provider + "_not_linked", {
+      message: "This sign-in isn't in a hub yet. Create a hub, or type the invite code a parent gave you.",
+      account_ticket: ticket,
+      account: { provider, email: email || null },
+      hubs: [],
+    });
+  }
+  const hubs = list.map(({ m, hh }) => ({ household_id: hh.id, hub_code: hh.hub_code, name: hh.name, member_name: m.name, role: m.role, expired: hh.expired }));
+  if (list.length > 1 && !b.household_id) {
+    return json({ ok: true, pick: true, hubs, account_ticket: await accountTicket(env, provider, subject, email), account: { provider, email: email || null } });
+  }
+  const hit = b.household_id ? list.find((x) => x.hh.id === b.household_id) : list[0];
+  if (!hit) return err(404, "hub_not_found", { message: "That hub isn't one of yours." });
+  const token = await startSession(env, hit.m.id, request, { name: b.device_name });
+  return json({ ok: true, token, pending: false, linked: true, member: memberOut(hit.m), household: hit.hh, hubs });
+}
+
+// POST /v1/auth/pick {account_ticket, household_id}
+async function authPick(env, request, hosted) {
+  const b = await body(request);
+  const a = await takeAccount(env, b.account_ticket);
+  if (!a) return err(401, "ticket_expired", { message: "That sign-in took too long. Sign in again." });
+  if (!b.household_id) return err(400, "household_needed");
+  return accountSignIn(env, request, hosted, a.provider, a.subject, a.email, b);
+}
+
+// ----- ways in and admin -----
+
+async function waysIn(env, memberId) {
+  const r = await env.DB.prepare(
+    `SELECT COUNT(DISTINCT CASE WHEN provider = 'passkey' THEN 'passkey:' || subject ELSE provider END) AS n FROM identities WHERE member_id = ?1 AND provider IN ('apple','google','passkey','cloudflare_access','microsoft')`
+  )
+    .bind(memberId)
+    .first();
+  const accounts = r?.n || 0;
+  const recovery = await hasRecovery(env, memberId);
+  return { accounts, recovery, total: accounts + (recovery ? 1 : 0) };
+}
+
+// Admin: an active parent on a phone or iPad (not a TV), with an account sign-in and two ways in.
+async function adminState(env, me) {
+  if (me.member.role !== "parent" || me.member.status !== "active") return { admin: false, reason: "parents_only" };
+  if (me.kind === "tv") return { admin: false, reason: "not_on_tv" };
+  const w = await waysIn(env, me.member.id);
+  if (w.accounts < 1) return { admin: false, reason: "add_sign_in", ways: w };
+  if (w.total < 2) return { admin: false, reason: "second_way_in", ways: w };
+  return { admin: true, ways: w };
+}
+
+const ADMIN_MESSAGES = {
+  parents_only: "Only parents can do that.",
+  not_on_tv: "Family and sign-in changes are made on a phone or iPad, not on a TV.",
+  add_sign_in: "Add Apple, Google, email or a passkey to your account to unlock admin.",
+  second_way_in: "Add a second sign-in or save a recovery code to unlock admin.",
+};
+
+// Removing a sign-in can't leave a hub with no parent who can manage it.
+async function keepsAdmin(env, me, provider, passkeyId) {
+  const tv = notOnTv(me);
+  if (tv) return tv;
+  const st = await adminState(env, me);
+  if (!st.admin) return null;
+  const q = passkeyId
+    ? env.DB.prepare("SELECT COUNT(*) AS n FROM identities WHERE id = ?1 AND provider = 'passkey' AND member_id = ?2").bind(passkeyId, me.member.id)
+    : env.DB.prepare("SELECT COUNT(*) AS n FROM identities WHERE provider = ?1 AND member_id = ?2").bind(provider, me.member.id);
+  if (!((await q.first())?.n > 0)) return null;
+  const left = { accounts: st.ways.accounts - 1, total: st.ways.total - 1 };
+  if (left.accounts >= 1 && left.total >= 2) return null;
+  const others = (await env.DB.prepare("SELECT id FROM members WHERE household_id = ?1 AND role = 'parent' AND status = 'active' AND id != ?2 AND remove_at IS NULL").bind(me.household.id, me.member.id).all()).results;
+  for (const o of others) {
+    const w = await waysIn(env, o.id);
+    if (w.accounts >= 1 && w.total >= 2) return null;
+  }
+  return err(409, "last_admin", { message: "You're the only parent who can manage this hub. Add another sign-in first, then remove this one." });
+}
+
+async function needAdmin(env, me) {
+  const s = await adminState(env, me);
+  if (s.admin) return null;
+  return err(403, s.reason === "parents_only" ? "parents_only" : "admin_locked", { reason: s.reason, message: ADMIN_MESSAGES[s.reason] });
+}
+
+// Sign-in changes (adding Apple, a passkey, a recovery code...) are never made from a TV.
+function notOnTv(me) {
+  return me.kind === "tv" ? err(403, "not_on_tv", { message: ADMIN_MESSAGES.not_on_tv }) : null;
+}
+
+// Kids add an account sign-in themselves at 13 and up, or younger when a parent allows it.
+function mayLink(me) {
+  if (me.kind === "tv") return err(403, "not_on_tv", { message: ADMIN_MESSAGES.not_on_tv });
+  if (me.member.role === "kid" && !me.member.teen && !me.member.may_link) {
+    return err(403, "ask_a_parent", { message: "Ask a parent to let you add a sign-in." });
+  }
+  return null;
+}
+
+// ----- alerts -----
+
+async function addAlert(env, hid, kind, text, about = null) {
+  await env.DB.prepare("INSERT INTO alerts(id, household_id, kind, text, about) VALUES (?1, ?2, ?3, ?4, ?5)").bind(id("al"), hid, kind, text.slice(0, 300), about).run();
+}
+
+async function listAlerts(env, me, url) {
+  if (me.member.role !== "parent") return err(403, "parents_only");
+  await env.DB.prepare("DELETE FROM alerts WHERE household_id = ?1 AND created_at < datetime('now', '-60 days')").bind(me.household.id).run();
+  const since = url.searchParams.get("since");
+  const rows = (
+    await env.DB.prepare(
+      `SELECT id, kind, text, about, created_at FROM alerts WHERE household_id = ?1 ${since ? "AND created_at > ?2" : ""} ORDER BY created_at DESC LIMIT 50`
+    )
+      .bind(...(since ? [me.household.id, sqlTime(Date.parse(since) || 0)] : [me.household.id]))
+      .all()
+  ).results;
+  return json({ alerts: rows.map((r) => ({ ...r, created_at: isoOut(r.created_at) })) });
+}
+
+// ----- parents: invites, removal with undo, restore -----
+
+async function oneUseCode(env, hid, { role, name, by, memberId = null, purpose, ms }) {
+  const expires = sqlTime(Date.now() + ms);
+  for (let i = 0; i < 6; i++) {
+    const code = randomCode(8);
+    try {
+      await env.DB.prepare(
+        "INSERT INTO join_codes(code, household_id, role, name, needs_approval, uses_left, created_by, expires_at, member_id, purpose) VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, ?6, ?7, ?8)"
+      )
+        .bind(code, hid, role, name || null, by, expires, memberId, purpose)
+        .run();
+      return { code, expires_at: isoOut(expires) };
+    } catch {}
+  }
+  return null;
+}
+
+// POST /v1/invites {name}: a named, one-use parent invite that lasts 7 days.
+async function createInvite(env, me, request) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  if (await limited(env, "invites:" + me.household.id, 20, 3600)) return err(429, "too_many", { message: "Too many invites. Wait a bit and try again." });
+  const b = await body(request);
+  const name = cleanName(b.name);
+  if (!name) return err(400, "name_needed", { message: "Type the new parent's name." });
+  const c = await oneUseCode(env, me.household.id, { role: "parent", name, by: me.member.id, purpose: "invite", ms: INVITE_DAYS * DAY_MS });
+  if (!c) return err(500, "try_again");
+  await addAlert(env, me.household.id, "invite_made", `${me.member.name} made an invite for ${name} to join as a parent.`);
+  return json({ ok: true, code: fmtCode(c.code), raw_code: c.code, name, role: "parent", expires_at: c.expires_at });
+}
+
+async function activeParents(env, hid, exceptId = "") {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM members WHERE household_id = ?1 AND role = 'parent' AND status = 'active' AND remove_at IS NULL AND id != ?2")
+    .bind(hid, exceptId)
+    .first();
+  return r?.n || 0;
+}
+
+const removalDue = (m) => !!m.remove_at && parseSql(m.remove_at) <= Date.now();
+
+async function finishRemoval(env, memberId) {
+  await ensureRecovery(env);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE members SET status = 'removed', remove_at = NULL WHERE id = ?1").bind(memberId),
+    env.DB.prepare("DELETE FROM sessions WHERE member_id = ?1").bind(memberId),
+    env.DB.prepare("DELETE FROM identities WHERE member_id = ?1").bind(memberId),
+    env.DB.prepare("DELETE FROM recovery_codes WHERE member_id = ?1").bind(memberId),
+    env.DB.prepare("DELETE FROM join_codes WHERE member_id = ?1").bind(memberId),
+  ]);
+}
+
+async function finishDueRemovals(env, hid) {
+  const due = (
+    await env.DB.prepare("SELECT id, name FROM members WHERE household_id = ?1 AND remove_at IS NOT NULL AND remove_at <= datetime('now') AND status != 'removed'")
+      .bind(hid)
+      .all()
+  ).results;
+  for (const m of due) {
+    await finishRemoval(env, m.id);
+    await addAlert(env, hid, "parent_removed", `${m.name} is no longer a parent in this hub.`, m.id);
+  }
+}
+
+// POST /v1/members/:id/keep: undoes a parent's removal during its 3 days.
+async function keepMember(env, me, memberId) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  if (memberId === me.member.id) return err(400, "ask_another_parent", { message: "Another parent has to undo your removal." });
+  const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active' AND remove_at IS NOT NULL").bind(memberId, me.household.id).first();
+  if (!m) return err(404, "not_found");
+  await env.DB.prepare("UPDATE members SET remove_at = NULL, remove_by = NULL WHERE id = ?1").bind(memberId).run();
+  await addAlert(env, me.household.id, "removal_undone", `${me.member.name} stopped ${m.name}'s removal.`, memberId);
+  return json({ ok: true });
+}
+
+// POST /v1/members/:id/restore: a one-use code (24 hours) that signs that person back in on a new device.
+async function restoreMember(env, me, memberId) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active'").bind(memberId, me.household.id).first();
+  if (!m) return err(404, "not_found");
+  const c = await oneUseCode(env, me.household.id, { role: m.role, name: m.name, by: me.member.id, memberId, purpose: "restore", ms: RESTORE_HOURS * 3600e3 });
+  if (!c) return err(500, "try_again");
+  await addAlert(env, me.household.id, "restore_made", `${me.member.name} made a sign-in code for ${m.name}.`, memberId);
+  return json({ ok: true, code: fmtCode(c.code), raw_code: c.code, expires_at: c.expires_at });
+}
+
+// ----- kids: 6-digit numbers -----
+
+function easyNumber(n) {
+  if (/^(\d)\1{5}$/.test(n)) return true; // 000000, 111111
+  const d = [...n].map(Number);
+  const steps = d.slice(1).map((x, i) => (x - d[i] + 10) % 10);
+  if (steps.every((s) => s === 1) || steps.every((s) => s === 9)) return true; // 123456, 654321, 890123
+  if (/^(\d\d)\1\1$/.test(n) || /^(\d\d\d)\1$/.test(n)) return true; // 121212, 123123
+  if (/^(\d)\1(\d)\2(\d)\3$/.test(n)) return true; // 112233
+  if (/^(\d)(\d)(\d)\3\2\1$/.test(n)) return true; // 123321
+  if (/^(19|20)\d\d$/.test(n.slice(2)) && /^(0[1-9]|1[0-2])$/.test(n.slice(0, 2))) return true; // MMYYYY
+  if (/^(19|20)\d\d(0[1-9]|1[0-2])$/.test(n)) return true; // YYYYMM
+  return ["159753", "147258", "258369", "369258", "852456", "456852", "520520", "696969", "131313", "007007", "102030", "010203", "246810", "135790", "112358"].includes(n);
+}
+
+function newNumber() {
+  for (;;) {
+    const b = crypto.getRandomValues(new Uint32Array(1))[0];
+    if (b >= 4294000000) continue; // keep it even across 000000-999999
+    const n = String(b % 1000000).padStart(6, "0");
+    if (!easyNumber(n)) return n;
+  }
+}
+
+const pinHash = (salt, n) => sha("kid-number:" + salt + ":" + n);
+
+// until: none, 1d, 7d, 30d, 90d, or a date (YYYY-MM-DD, the end of that day in the hub's time zone is close enough).
+function untilFrom(raw) {
+  const s = String(raw ?? "none").trim().toLowerCase();
+  if (!s || s === "none" || s === "null") return { ok: true, value: null };
+  const m = s.match(/^(\d+)d$/);
+  if (m && [1, 7, 30, 90].includes(Number(m[1]))) return { ok: true, value: sqlTime(Date.now() + Number(m[1]) * DAY_MS) };
+  const dm = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dm) {
+    const ms = Date.UTC(+dm[1], +dm[2] - 1, +dm[3], 23, 59, 59);
+    if (Number.isFinite(ms) && ms > Date.now() && ms < Date.now() + 3 * 366 * DAY_MS) return { ok: true, value: sqlTime(ms) };
+  }
+  return { ok: false };
+}
+
+async function setNumber(env, memberId, until) {
+  const n = newNumber();
+  const salt = newToken().slice(0, 24);
+  await env.DB.prepare(
+    "UPDATE members SET pin_hash = ?2, pin_salt = ?3, pin_until = ?4, pin_off = 0, pin_misses = 0, pin_wait_until = 0, pin_locked = 0 WHERE id = ?1"
+  )
+    .bind(memberId, await pinHash(salt, n), salt, until)
+    .run();
+  return n;
+}
+
+// POST /v1/kids {name, teen?, until?}
+async function addKid(env, me, request) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  const b = await body(request);
+  const name = cleanName(b.name);
+  if (!name) return err(400, "name_needed", { message: "Type the kid's name." });
+  const u = untilFrom(b.until);
+  if (!u.ok) return err(400, "bad_until", { message: "Pick 1 day, 1 week, 30 days, 90 days, a future date, or no end date." });
+  const dupe = await env.DB.prepare("SELECT 1 FROM members WHERE household_id = ?1 AND status = 'active' AND lower(name) = lower(?2)").bind(me.household.id, name).first();
+  if (dupe) return err(409, "name_taken", { message: "Someone in this hub already has that name. Add a last initial so the names differ." });
+  const mid = id("m");
+  await env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color, teen) VALUES (?1, ?2, ?3, 'kid', 0, 'active', ?4, ?5)")
+    .bind(mid, me.household.id, name, String(b.color || "").replace(/[^0-9a-fA-F]/g, "").slice(0, 6) || (await nextColor(env, me.household.id)), b.teen ? 1 : 0)
+    .run();
+  const number = await setNumber(env, mid, u.value);
+  const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1").bind(mid).first();
+  return json({ ok: true, member: await memberAdminOut(env, m), number });
+}
+
+// POST /v1/members/:id/number {until?}: makes a new number; the old one stops working.
+async function newKidNumber(env, me, memberId, request) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active' AND role = 'kid'").bind(memberId, me.household.id).first();
+  if (!m) return err(404, "not_found");
+  const b = await body(request);
+  const u = b.until === undefined ? { ok: true, value: m.pin_until && parseSql(m.pin_until) > Date.now() ? m.pin_until : null } : untilFrom(b.until);
+  if (!u.ok) return err(400, "bad_until", { message: "Pick 1 day, 1 week, 30 days, 90 days, a future date, or no end date." });
+  const number = await setNumber(env, memberId, u.value);
+  const out = await env.DB.prepare("SELECT * FROM members WHERE id = ?1").bind(memberId).first();
+  return json({ ok: true, member: await memberAdminOut(env, out), number, send_to: m.teen && m.kid_email ? "kid" : "parent", kid_email: m.teen ? m.kid_email || null : null });
+}
+
+async function unlockKid(env, me, memberId) {
+  const no = await needAdmin(env, me);
+  if (no) return no;
+  const r = await env.DB.prepare("UPDATE members SET pin_misses = 0, pin_wait_until = 0, pin_locked = 0 WHERE id = ?1 AND household_id = ?2 AND role = 'kid' AND status = 'active'")
+    .bind(memberId, me.household.id)
+    .run();
+  if (!r.meta || !r.meta.changes) {
+    const m = await env.DB.prepare("SELECT 1 FROM members WHERE id = ?1 AND household_id = ?2 AND role = 'kid' AND status = 'active'").bind(memberId, me.household.id).first();
+    if (!m) return err(404, "not_found");
+  }
+  return json({ ok: true });
+}
+
+// POST /v1/me/number-off: a kid who has an account sign-in turns their own number off.
+async function kidNumberOff(env, me) {
+  if (me.member.role !== "kid") return err(400, "kids_only");
+  const w = await waysIn(env, me.member.id);
+  if (w.accounts < 1) return err(400, "add_sign_in_first", { message: "Add a sign-in first, so you can still get in." });
+  await env.DB.prepare("UPDATE members SET pin_off = 1 WHERE id = ?1").bind(me.member.id).run();
+  return json({ ok: true });
+}
+
+async function hubByCode(env, raw, hosted) {
+  const code = cleanHubCode(raw);
+  if (!code) return null;
+  const r = await env.DB.prepare("SELECT id FROM households WHERE hub_code = ?1").bind(code).first();
+  return r ? loadHousehold(env, r.id, hosted) : null;
+}
+
+const numberLive = (m) => !!m.pin_hash && !m.pin_off && !(m.pin_until && parseSql(m.pin_until) <= Date.now());
+
+// GET /v1/hubs/:hub_code/people: names for the hub link's sign-in screen. Only kids with a number in use.
+async function hubPeople(env, request, raw, hosted) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "hubpeople:" + ip, 60, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  const hh = await hubByCode(env, raw, hosted);
+  if (!hh) return err(404, "hub_not_found", { message: "That hub link didn't work. Ask a parent for it again." });
+  const rows = (
+    await env.DB.prepare("SELECT * FROM members WHERE household_id = ?1 AND status = 'active' AND role = 'kid' ORDER BY created_at").bind(hh.id).all()
+  ).results.filter((m) => numberLive(m) && !removalDue(m));
+  return json({ hub: { hub_code: hh.hub_code, name: hh.name, expired: hh.expired }, people: rows.map((m) => ({ id: m.id, name: m.name, color: m.color || "" })) });
+}
+
+// POST /v1/auth/number {hub_code, member_id, number, device_name}
+async function numberSignIn(env, request, hosted) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "number:" + ip, 30, 600)) return err(429, "too_many", { message: "Too many tries. Wait a few minutes and try again." });
+  const b = await body(request);
+  const hh = await hubByCode(env, b.hub_code, hosted);
+  const wrong = (extra = {}) => err(401, "number_wrong", { message: "That number didn't work. Try again.", ...extra });
+  if (!hh) return err(404, "hub_not_found", { message: "That hub link didn't work. Ask a parent for it again." });
+  const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active' AND role = 'kid'").bind(String(b.member_id || ""), hh.id).first();
+  if (!m || removalDue(m)) return wrong();
+  if (!m.pin_hash || m.pin_off) return err(403, "number_off", { message: "Your number is turned off. Sign in another way, or ask a parent." });
+  if (m.pin_until && parseSql(m.pin_until) <= Date.now()) return err(403, "number_ended", { message: "Your number has ended. Ask a parent for a new one." });
+  if (m.pin_locked) return err(423, "number_locked", { message: "Your number is locked after too many tries. Ask a parent to unlock it." });
+  const now = Date.now();
+  if (m.pin_wait_until > now) {
+    const secs = Math.ceil((m.pin_wait_until - now) / 1000);
+    return err(429, "wait", { retry_after: secs, message: `Wait ${secs} seconds and try again.` });
+  }
+  const n = String(b.number || "").replace(/\D/g, "");
+  if (n.length === 6 && (await pinHash(m.pin_salt, n)) === m.pin_hash) {
+    await env.DB.prepare("UPDATE members SET pin_misses = 0, pin_wait_until = 0 WHERE id = ?1").bind(m.id).run();
+    if (hh.expired) return err(402, "hub_expired", { message: "This hub's time on the test server has run out. Ask a parent.", household: hh });
+    const token = await startSession(env, m.id, request, { name: b.device_name });
+    const fresh = await env.DB.prepare("SELECT * FROM members WHERE id = ?1").bind(m.id).first();
+    return json({ ok: true, token, pending: false, linked: true, member: memberOut(fresh), household: hh });
+  }
+  const misses = (m.pin_misses || 0) + 1;
+  if (misses >= PIN_LOCK_MISSES) {
+    await env.DB.prepare("UPDATE members SET pin_misses = ?2, pin_locked = 1 WHERE id = ?1").bind(m.id, misses).run();
+    await addAlert(env, hh.id, "number_locked", `${m.name}'s number locked after ${misses} wrong tries. A parent can unlock it in Family and sign-in.`, m.id);
+    return err(423, "number_locked", { message: "Your number is locked after too many tries. Ask a parent to unlock it." });
+  }
+  const wait = misses >= PIN_SOFT_MISSES ? 30e3 * 2 ** (misses - PIN_SOFT_MISSES) : 0;
+  await env.DB.prepare("UPDATE members SET pin_misses = ?2, pin_wait_until = ?3 WHERE id = ?1").bind(m.id, misses, wait ? now + wait : 0).run();
+  return wrong(wait ? { retry_after: Math.ceil(wait / 1000), tries_left: PIN_LOCK_MISSES - misses } : { tries_left: PIN_LOCK_MISSES - misses });
+}
+
+// ----- devices -----
+
+const sessionId = (hash) => hash.slice(0, 16);
+
+async function listDevices(env, me) {
+  const s = await adminState(env, me);
+  const rows = (
+    await env.DB.prepare(
+      `SELECT s.token_hash, s.member_id, s.device, s.kind, s.name, s.created_at, s.last_seen, m.name AS member_name
+         FROM sessions s JOIN members m ON m.id = s.member_id
+        WHERE m.household_id = ?1 ${s.admin ? "" : "AND s.member_id = ?2"} ORDER BY s.last_seen DESC`
+    )
+      .bind(...(s.admin ? [me.household.id] : [me.household.id, me.member.id]))
+      .all()
+  ).results;
+  return json({
+    devices: rows.map((r) => ({
+      id: sessionId(r.token_hash),
+      member_id: r.member_id,
+      member_name: r.member_name,
+      name: r.name || r.device || "",
+      kind: r.kind || "app",
+      created_at: isoOut(r.created_at),
+      last_seen: isoOut(r.last_seen),
+      this_device: r.token_hash === me.tokenHash,
+    })),
+  });
+}
+
+async function removeDevice(env, me, sid) {
+  if (!/^[0-9a-f]{16}$/.test(sid)) return err(404, "not_found");
+  const row = await env.DB.prepare(
+    "SELECT s.token_hash, s.member_id FROM sessions s JOIN members m ON m.id = s.member_id WHERE m.household_id = ?1 AND substr(s.token_hash, 1, 16) = ?2"
+  )
+    .bind(me.household.id, sid)
+    .first();
+  if (!row) return err(404, "not_found");
+  if (row.member_id !== me.member.id) {
+    const no = await needAdmin(env, me);
+    if (no) return no;
+  }
+  await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?1").bind(row.token_hash).run();
+  return json({ ok: true });
+}
+
+// POST /v1/tv/code {tv_name}: on a phone or iPad, a one-use code the TV signs in with (as this person).
+async function tvCode(env, me, request) {
+  if (me.kind === "tv") return err(403, "not_on_tv", { message: "Sign in a TV from a phone or iPad." });
+  if (await limited(env, "tvcode:" + me.member.id, 20, 3600)) return err(429, "too_many", { message: "Too many tries. Wait a bit and try again." });
+  const b = await body(request);
+  const tvName = cleanName(b.tv_name) || "TV";
+  const c = await oneUseCode(env, me.household.id, { role: me.member.role, name: tvName, by: me.member.id, memberId: me.member.id, purpose: "tv", ms: TV_CODE_MINUTES * 60e3 });
+  if (!c) return err(500, "try_again");
+  return json({ ok: true, code: c.code, tv_name: tvName, expires_at: c.expires_at });
+}
+
+// POST /v1/join with an 8-letter code: a parent invite, a TV sign-in or a restore code.
+async function joinV3(env, request, hosted, code, b) {
+  const c = await env.DB.prepare("SELECT * FROM join_codes WHERE code = ?1 AND uses_left > 0 AND expires_at > datetime('now') AND purpose IS NOT NULL").bind(code).first();
+  const notFound = () => err(404, "code_not_found", { message: "That code didn't work. Ask a parent for a new one." });
+  if (!c) return notFound();
+  const hh = await loadHousehold(env, c.household_id, hosted);
+  if (!hh) return notFound();
+  if (hh.expired) return err(402, "hub_expired", { message: "This hub's time on the test server has run out. Ask the parent who set it up.", household: hh });
+  const use = async () => {
+    const r = await env.DB.prepare("UPDATE join_codes SET uses_left = uses_left - 1 WHERE code = ?1 AND uses_left > 0").bind(code).run();
+    return !!(r.meta && r.meta.changes);
+  };
+
+  if (c.purpose === "tv" || c.purpose === "restore") {
+    const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active'").bind(c.member_id, c.household_id).first();
+    if (!m || removalDue(m)) return notFound();
+    if (!(await use())) return notFound();
+    const isTv = c.purpose === "tv";
+    const token = await startSession(env, m.id, request, { kind: isTv ? "tv" : "app", name: isTv ? c.name : b.device_name });
+    if (!isTv) await addAlert(env, hh.id, "restored", `${m.name} signed back in with a code from a parent.`, m.id);
+    return json({ ok: true, token, pending: false, linked: true, tv: isTv, member: memberOut(m), household: hh });
+  }
+
+  if (c.purpose === "invite") {
+    const name = cleanName(c.name) || cleanName(b.name);
+    if (!name) return err(400, "your_name_needed", { message: "Tell us your name." });
+    let acct = null;
+    if (b.account_ticket) {
+      acct = await takeAccount(env, b.account_ticket);
+      if (!acct) return err(401, "ticket_expired", { message: "That sign-in took too long. Sign in again, then type the code." });
+      if (hh.allowed_methods && !hh.allowed_methods.includes(METHOD_OF[acct.provider])) acct = null;
+    }
+    if (!(await use())) return notFound();
+    const mid = id("m");
+    await env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color) VALUES (?1, ?2, ?3, 'parent', 0, 'active', ?4)")
+      .bind(mid, c.household_id, name, await nextColor(env, c.household_id))
+      .run();
+    let linked = false;
+    if (acct) linked = await linkAccount(env, mid, c.household_id, acct);
+    const by = c.created_by ? await env.DB.prepare("SELECT name FROM members WHERE id = ?1").bind(c.created_by).first() : null;
+    await addAlert(env, hh.id, "invite_used", `${name} joined as a parent${by ? " with " + by.name + "'s invite" : ""}.`, mid);
+    const token = await startSession(env, mid, request, { name: b.device_name });
+    const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1").bind(mid).first();
+    return json({ ok: true, token, pending: false, account_linked: linked, member: memberOut(m), household: hh });
+  }
+  return notFound();
+}
+
+// ----- the directory -----
+
+async function directoryLookup(env, request, raw) {
+  const ip = request.headers.get("cf-connecting-ip") || "x";
+  if (await limited(env, "dir:" + ip, 120, 3600)) return err(429, "too_many");
+  const code = cleanHubCode(raw);
+  if (!code) return err(404, "hub_not_found");
+  const r = await env.DB.prepare("SELECT hub_code, storage, server FROM hub_registry WHERE hub_code = ?1").bind(code).first();
+  if (!r) return err(404, "hub_not_found", { message: "That hub link didn't work. Ask a parent for it again." });
+  const storage = r.storage || "test";
+  return json({ hub_code: r.hub_code, storage, server: storage === "test" ? "https://api.oikosly.com" : storage === "own" ? r.server || null : null });
+}
+
+// What a parent with admin sees about each person.
+async function memberAdminOut(env, m) {
+  const out = memberOut(m);
+  out.removing_at = m.remove_at ? isoOut(m.remove_at) : null;
+  if (m.role === "kid") {
+    out.number = { set: !!m.pin_hash, on: numberLive(m), off: !!m.pin_off, until: m.pin_until ? isoOut(m.pin_until) : null, locked: !!m.pin_locked, misses: m.pin_misses || 0 };
+    out.teen = !!m.teen;
+    out.may_link = !!m.may_link;
+    out.kid_email = m.teen ? m.kid_email || null : null;
+  }
+  const w = await waysIn(env, m.id);
+  out.sign_ins = w.accounts;
+  out.has_recovery = w.recovery;
+  if (m.role === "parent") out.admin = w.accounts >= 1 && w.total >= 2;
+  return out;
+}
+
 // ---------- setup routes ----------
 
 async function config(env, hosted) {
-  const out = { ok: true, service: "oikosly", mode: hosted ? "test" : OWN_KIND, methods: availableMethods(env), version: 2 };
+  const out = { ok: true, service: "oikosly", mode: hosted ? "test" : OWN_KIND, methods: availableMethods(env), version: 3, account_first: true };
   if (hosted) {
     out.needs = "server_code";
   } else {
@@ -1156,6 +1836,25 @@ async function createHousehold(env, request, hosted) {
   if (!hhName) return err(400, "household_name_needed", { message: "Give your family hub a name." });
   if (!you) return err(400, "your_name_needed", { message: "Tell us your name." });
 
+  // Account first: the person creating the hub has signed in (an account ticket), or is signed in to another hub
+  // here with an account sign-in, which is copied to the new hub.
+  let accounts = [];
+  if (b.account_ticket) {
+    const a = await takeAccount(env, b.account_ticket);
+    if (!a) return err(401, "ticket_expired", { message: "That sign-in took too long. Sign in again, then create the hub." });
+    accounts = [a];
+  } else {
+    const me = await whoami(env, request, hosted);
+    if (me && me.member.status === "active" && me.kind !== "tv") {
+      accounts = (
+        await env.DB.prepare("SELECT provider, subject, email FROM identities WHERE member_id = ?1 AND provider IN ('apple','google','passkey','cloudflare_access','microsoft')")
+          .bind(me.member.id)
+          .all()
+      ).results;
+    }
+  }
+  if (!accounts.length) return err(401, "sign_in_first", { message: "Sign in with Apple, Google or email first, then create your hub." });
+
   let sc = null;
   if (hosted) {
     if (!cleanCode(b.server_code)) return err(403, "server_code_needed", { message: "The test server needs a code from Oikosly." });
@@ -1173,16 +1872,19 @@ async function createHousehold(env, request, hosted) {
   const hid = id("hh");
   const mid = id("m");
   const expires = sc ? sqlTime(Date.now() + sc.days * DAY_MS) : null;
+  const methods = ["code", "apple", "google", "passkey"];
+  if (accessConf(env) && !inICloud(env)) methods.push("cloudflare_access");
   const stmts = [
-    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, '[\"code\",\"apple\",\"passkey\"]', ?4)").bind(hid, hhName, tz, expires, newHubCode()),
+    env.DB.prepare("INSERT INTO households(id, hub_code, name, tz, allowed_methods, expires_at) VALUES (?1, ?5, ?2, ?3, ?6, ?4)").bind(hid, hhName, tz, expires, newHubCode(), JSON.stringify(methods)),
     env.DB.prepare("INSERT INTO members(id, household_id, name, role, is_owner, status, color) VALUES (?1, ?2, ?3, 'parent', 1, 'active', ?4)").bind(mid, hid, you, COLORS[0]),
   ];
   if (sc) stmts.push(...useCodeStmts(env, sc, hid, "start"));
   await env.DB.batch(stmts);
-  const token = await startSession(env, mid, request);
+  for (const a of accounts) await linkAccount(env, mid, hid, a);
+  const token = await startSession(env, mid, request, { name: b.device_name });
   const recoveryCode = await newRecoveryCode(env, mid);
   if (hosted) await registerHere(env, hid, "test");
-  else await reportHub(env, hid);
+  else await reportHub(env, hid, new URL(request.url).origin);
   return json({
     ok: true,
     token,
@@ -1210,7 +1912,8 @@ async function renew(env, me, request, hosted) {
 }
 
 async function updateHousehold(env, me, request, hosted) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const b = await body(request);
   const sets = [];
   const vals = [];
@@ -1226,7 +1929,8 @@ async function updateHousehold(env, me, request, hosted) {
   }
   if (b.allowed_methods !== undefined) {
     const ok = ["code", "google", "microsoft", "apple", "passkey", "email", "cloudflare_access"];
-    const list = [...new Set((Array.isArray(b.allowed_methods) ? b.allowed_methods : []).filter((x) => ok.includes(x)))];
+    // Email sign-in (Cloudflare Access) isn't offered on iCloud hubs.
+    const list = [...new Set((Array.isArray(b.allowed_methods) ? b.allowed_methods : []).filter((x) => ok.includes(x) && !(inICloud(env) && (x === "email" || x === "cloudflare_access"))))];
     if (!list.includes("code")) list.unshift("code"); // join codes always work, so kids can get in
     sets.push("allowed_methods = ?" + (vals.length + 1));
     vals.push(JSON.stringify(list));
@@ -1238,18 +1942,24 @@ async function updateHousehold(env, me, request, hosted) {
 }
 
 async function listMembers(env, me) {
+  await finishDueRemovals(env, me.household.id);
+  const admin = (await adminState(env, me)).admin;
   const parent = me.member.role === "parent";
   const rows = await env.DB.prepare(
-    `SELECT id, name, role, is_owner, status, color FROM members
+    `SELECT * FROM members
       WHERE household_id = ?1 AND status IN (${parent ? "'active','pending'" : "'active'"}) ORDER BY is_owner DESC, created_at`
   )
     .bind(me.household.id)
     .all();
-  return json({ members: rows.results.map(memberOut) });
+  if (!admin) return json({ admin: false, members: rows.results.map(memberOut) });
+  const out = [];
+  for (const m of rows.results) out.push(await memberAdminOut(env, m));
+  return json({ admin: true, members: out });
 }
 
 async function updateMember(env, me, memberId, request) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2").bind(memberId, me.household.id).first();
   if (!m || m.status === "removed") return err(404, "not_found");
   const b = await body(request);
@@ -1263,7 +1973,7 @@ async function updateMember(env, me, memberId, request) {
   }
   if (b.role !== undefined) {
     if (!["parent", "kid"].includes(b.role)) return err(400, "bad_role");
-    if (m.is_owner && b.role !== "parent") return err(400, "organizer_stays_parent");
+    if (m.role === "parent" && b.role === "kid" && (await activeParents(env, me.household.id, m.id)) < 1) return err(400, "last_parent", { message: "A hub needs at least one parent." });
     sets.push("role = ?" + (vals.length + 1));
     vals.push(b.role);
   }
@@ -1272,32 +1982,74 @@ async function updateMember(env, me, memberId, request) {
     sets.push("color = ?" + (vals.length + 1));
     vals.push(c);
   }
+  // Kids: 13 and up, may add a sign-in, their email (13 and up only), their number's end date or turning it off.
+  const kid = (b.role || m.role) === "kid";
+  const flag = (k, col) => {
+    if (b[k] === undefined) return;
+    sets.push(col + " = ?" + (vals.length + 1));
+    vals.push(b[k] ? 1 : 0);
+  };
+  if (kid) {
+    flag("teen", "teen");
+    flag("may_link", "may_link");
+    flag("number_off", "pin_off");
+    if (b.kid_email !== undefined) {
+      const e = String(b.kid_email || "").trim().toLowerCase().slice(0, 200);
+      if (e && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) return err(400, "bad_email", { message: "That email doesn't look right." });
+      const teen = b.teen !== undefined ? !!b.teen : !!m.teen;
+      if (e && !teen) return err(400, "teens_only", { message: "A kid's email can be added from age 13." });
+      sets.push("kid_email = ?" + (vals.length + 1));
+      vals.push(e || null);
+    }
+    if (b.teen === false || b.teen === 0) sets.push("kid_email = NULL");
+    if (b.until !== undefined) {
+      const u = untilFrom(b.until);
+      if (!u.ok) return err(400, "bad_until", { message: "Pick 1 day, 1 week, 30 days, 90 days, a future date, or no end date." });
+      sets.push("pin_until = ?" + (vals.length + 1));
+      vals.push(u.value);
+    }
+  }
   if (!sets.length) return err(400, "nothing_to_change");
   vals.push(memberId);
   await env.DB.prepare(`UPDATE members SET ${sets.join(", ")} WHERE id = ?${vals.length}`).bind(...vals).run();
   const out = await env.DB.prepare("SELECT * FROM members WHERE id = ?1").bind(memberId).first();
-  return json({ ok: true, member: memberOut(out) });
+  return json({ ok: true, member: await memberAdminOut(env, out) });
 }
 
+// Kids (and people still waiting to be let in) are removed right away. A parent is removed after 3 days, every
+// parent is alerted, and any other parent can undo it in that time. The last parent can't be removed.
 async function removeMember(env, me, memberId) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const m = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2").bind(memberId, me.household.id).first();
   if (!m || m.status === "removed") return err(404, "not_found");
-  if (m.is_owner) return err(400, "cannot_remove_organizer");
-  await env.DB.batch([
-    env.DB.prepare("UPDATE members SET status = 'removed' WHERE id = ?1").bind(memberId),
-    env.DB.prepare("DELETE FROM sessions WHERE member_id = ?1").bind(memberId),
-    env.DB.prepare("UPDATE join_requests SET status = 'denied', decided_by = ?2, decided_at = datetime('now') WHERE member_id = ?1 AND status = 'pending'").bind(memberId, me.member.id),
-  ]);
+  if (m.role === "parent" && m.status === "active") {
+    if (m.remove_at) return json({ ok: true, removing_at: isoOut(m.remove_at) });
+    if ((await activeParents(env, me.household.id, m.id)) < 1) return err(400, "last_parent", { message: "A hub needs at least one parent." });
+    const at = sqlTime(Date.now() + PARENT_REMOVE_DAYS * DAY_MS);
+    await env.DB.prepare("UPDATE members SET remove_at = ?2, remove_by = ?3 WHERE id = ?1").bind(memberId, at, me.member.id).run();
+    const who = m.id === me.member.id ? `${me.member.name} chose to leave` : `${me.member.name} started removing ${m.name}`;
+    await addAlert(env, me.household.id, "parent_removing", `${who}. It takes effect in ${PARENT_REMOVE_DAYS} days, and any other parent can undo it before then.`, m.id);
+    return json({ ok: true, removing_at: isoOut(at) });
+  }
+  await env.DB.prepare("UPDATE join_requests SET status = 'denied', decided_by = ?2, decided_at = datetime('now') WHERE member_id = ?1 AND status = 'pending'").bind(memberId, me.member.id).run();
+  await finishRemoval(env, memberId);
   return json({ ok: true });
 }
 
 async function createCode(env, me, request) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
-  if (await limited(env, "codes:" + me.household.id, 30, 3600)) return err(429, "too_many");
   const b = await body(request);
   // link_self: a code that signs another device of yours in as you (the same person, not a new member).
+  // Anyone on a phone or iPad can make one for themselves; codes that add people need admin.
   const linkSelf = !!b.link_self;
+  if (linkSelf) {
+    const tv = notOnTv(me);
+    if (tv) return tv;
+  } else {
+    const no = await needAdmin(env, me);
+    if (no) return no;
+  }
+  if (await limited(env, "codes:" + me.household.id, 30, 3600)) return err(429, "too_many");
   const role = linkSelf ? me.member.role : b.role === "parent" ? "parent" : "kid";
   const name = cleanName(b.name);
   const uses = Math.max(1, Math.min(10, parseInt(b.uses, 10) || 1));
@@ -1321,9 +2073,10 @@ async function createCode(env, me, request) {
 }
 
 async function listCodes(env, me) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const rows = await env.DB.prepare(
-    "SELECT code, role, name, needs_approval, uses_left, expires_at, member_id FROM join_codes WHERE household_id = ?1 AND uses_left > 0 AND expires_at > datetime('now') ORDER BY created_at DESC"
+    "SELECT code, role, name, needs_approval, uses_left, expires_at, member_id, purpose FROM join_codes WHERE household_id = ?1 AND uses_left > 0 AND expires_at > datetime('now') AND (purpose IS NULL OR purpose = 'invite') ORDER BY created_at DESC"
   )
     .bind(me.household.id)
     .all();
@@ -1335,13 +2088,15 @@ async function listCodes(env, me) {
       uses_left: r.uses_left,
       needs_approval: !!r.needs_approval,
       link_self: !!r.member_id,
+      invite: r.purpose === "invite",
       expires_at: r.expires_at + "Z",
     })),
   });
 }
 
 async function deleteCode(env, me, code) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   await env.DB.prepare("DELETE FROM join_codes WHERE code = ?1 AND household_id = ?2").bind(cleanCode(code), me.household.id).run();
   return json({ ok: true });
 }
@@ -1352,7 +2107,8 @@ async function join(env, request, hosted) {
   const b = await body(request);
   const code = cleanCode(b.code);
   if (code.length === 16) return recover(env, request, code, hosted);
-  if (code.length !== 6) return err(400, "bad_code", { message: "A join code is 6 letters and numbers. A recovery code is 16." });
+  if (code.length === 8) return joinV3(env, request, hosted, code, b);
+  if (code.length !== 6) return err(400, "bad_code", { message: "An invite code is 8 letters and numbers. A recovery code is 16." });
   const c = await env.DB.prepare("SELECT * FROM join_codes WHERE code = ?1 AND uses_left > 0 AND expires_at > datetime('now')").bind(code).first();
   if (!c) return err(404, "code_not_found", { message: "That code didn't work. Ask a parent for a new one." });
   const hh = await loadHousehold(env, c.household_id, hosted);
@@ -1364,7 +2120,7 @@ async function join(env, request, hosted) {
     const lm = await env.DB.prepare("SELECT * FROM members WHERE id = ?1 AND household_id = ?2 AND status = 'active'").bind(c.member_id, c.household_id).first();
     if (!lm) return err(404, "code_not_found", { message: "That code didn't work. Ask a parent for a new one." });
     await env.DB.prepare("UPDATE join_codes SET uses_left = uses_left - 1 WHERE code = ?1").bind(code).run();
-    const ltoken = await startSession(env, lm.id, request);
+    const ltoken = await startSession(env, lm.id, request, { name: b.device_name });
     return json({ ok: true, token: ltoken, pending: false, linked: true, member: memberOut(lm), household: hh });
   }
   const name = cleanName(b.name) || cleanName(c.name);
@@ -1388,7 +2144,7 @@ async function join(env, request, hosted) {
     stmts.push(env.DB.prepare("INSERT INTO join_requests(id, household_id, member_id, method) VALUES (?1, ?2, ?3, 'code')").bind(id("rq"), c.household_id, mid));
   }
   await env.DB.batch(stmts);
-  const token = await startSession(env, mid, request);
+  const token = await startSession(env, mid, request, { name: b.device_name });
   return json({
     ok: true,
     token,
@@ -1399,7 +2155,8 @@ async function join(env, request, hosted) {
 }
 
 async function listRequests(env, me) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const rows = await env.DB.prepare(
     `SELECT r.id, r.method, r.email, r.created_at, m.id AS member_id, m.name, m.role
        FROM join_requests r JOIN members m ON m.id = r.member_id
@@ -1411,7 +2168,8 @@ async function listRequests(env, me) {
 }
 
 async function decide(env, me, reqId, request) {
-  if (me.member.role !== "parent") return err(403, "parents_only");
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const r = await env.DB.prepare("SELECT * FROM join_requests WHERE id = ?1 AND household_id = ?2 AND status = 'pending'").bind(reqId, me.household.id).first();
   if (!r) return err(404, "not_found");
   const b = await body(request);
@@ -2102,13 +2860,15 @@ const HUB_TABLES = {
   tasks: { by: "household" },
   meals: { by: "household" },
   calendar_feeds: { by: "household" },
+  alerts: { by: "household" },
 };
 const COLUMNS = {
   households: ["id", "hub_code", "name", "tz", "allowed_methods", "created_at"],
-  members: ["id", "household_id", "name", "role", "is_owner", "status", "created_at", "color"],
+  members: ["id", "household_id", "name", "role", "is_owner", "status", "created_at", "color", "pin_hash", "pin_salt", "pin_until", "pin_off", "pin_misses", "pin_wait_until", "pin_locked", "teen", "may_link", "kid_email", "remove_at", "remove_by"],
   identities: ["id", "member_id", "provider", "subject", "email", "created_at"],
-  sessions: ["token_hash", "member_id", "device", "created_at", "last_seen"],
-  join_codes: ["code", "household_id", "role", "name", "needs_approval", "uses_left", "created_by", "expires_at", "created_at", "member_id"],
+  sessions: ["token_hash", "member_id", "device", "created_at", "last_seen", "kind", "name"],
+  join_codes: ["code", "household_id", "role", "name", "needs_approval", "uses_left", "created_by", "expires_at", "created_at", "member_id", "purpose"],
+  alerts: ["id", "household_id", "kind", "text", "about", "created_at"],
   join_requests: ["id", "household_id", "member_id", "method", "email", "status", "decided_by", "created_at", "decided_at"],
   events: ["id", "household_id", "title", "start_utc", "end_utc", "all_day", "who", "location", "notes", "is_private", "repeat_rule", "created_by", "created_at"],
   tasks: ["id", "household_id", "title", "who", "repeat", "done_day", "streak", "due_day", "created_day"],
@@ -2123,7 +2883,7 @@ async function exportHub(env, hid, forMove) {
   if (!hh) return null;
   const out = { format: EXPORT_FORMAT, version: 1, exported_at: new Date().toISOString(), household: hh };
   for (const [t, spec] of Object.entries(HUB_TABLES)) {
-    if (!forMove && (t === "sessions" || t === "identities" || t === "join_codes" || t === "join_requests")) continue;
+    if (!forMove && (t === "sessions" || t === "identities" || t === "join_codes" || t === "join_requests" || t === "alerts")) continue;
     const cols = COLUMNS[t].join(", ");
     const q =
       spec.by === "household"
@@ -2146,6 +2906,7 @@ async function deleteHubRows(env, hid) {
     env.DB.prepare("DELETE FROM export_links WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM feed_events WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM calendar_feeds WHERE household_id = ?1").bind(hid),
+    env.DB.prepare("DELETE FROM alerts WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM members WHERE household_id = ?1").bind(hid),
     env.DB.prepare("DELETE FROM households WHERE id = ?1").bind(hid),
   ]);
@@ -2191,12 +2952,13 @@ async function importHub(env, request, hosted) {
     await deleteHubRows(env, hid);
     return err(400, "import_failed", { message: "The hub couldn't be moved in. Nothing was changed on the old server." });
   }
-  await reportHub(env, hid);
+  await reportHub(env, hid, new URL(request.url).origin);
   return json({ ok: true, household: await loadHousehold(env, hid, false), members: memberIds.size });
 }
 
 async function markMoved(env, me, request) {
-  if (!me.member.is_owner) return err(403, "organizer_only", { message: "Only the person who set up the hub can move it." });
+  const no = await needAdmin(env, me);
+  if (no) return no;
   const b = await body(request);
   const to = String(b.to || "").trim();
   let target = "icloud";
@@ -2791,7 +3553,14 @@ export default {
       if (path === "/" || path === "/v1/health") return json({ ok: true, service: "oikosly-api", mode: hosted ? "test" : OWN_KIND });
       await ensureHubCodes(env, hosted);
       await ensureFeeds(env);
+      await ensureV3(env, hosted);
       if (hosted && path === "/v1/registry" && method === "POST") return registryAdd(env, request);
+      let dm = path.match(/^\/v1\/directory\/([\w-]+)$/);
+      if (hosted && dm && method === "GET") return directoryLookup(env, request, dm[1]);
+      dm = path.match(/^\/v1\/hubs\/([\w-]+)\/people$/);
+      if (dm && method === "GET") return hubPeople(env, request, dm[1], hosted);
+      if (path === "/v1/auth/number" && method === "POST") return numberSignIn(env, request, hosted);
+      if (path === "/v1/auth/pick" && method === "POST") return authPick(env, request, hosted);
       if (path === "/v1/config" && method === "GET") return config(env, hosted);
       if (path === "/v1/households" && method === "POST") return createHousehold(env, request, hosted);
       if (path === "/v1/join" && method === "POST") return join(env, request, hosted);
@@ -2825,8 +3594,19 @@ export default {
       if (path === "/v1/me" || path === "/api/me") {
         if (!me) return signedOut();
         // A hub on its own server that couldn't reach the registry when it was made tries again.
-        if (!hosted && !me.registered && ctx) ctx.waitUntil(reportHub(env, me.household.id));
-        return path === "/api/me" ? apiMe(env, me) : json({ member: me.member, household: me.household, methods_available: availableMethods(env) });
+        if (!hosted && !me.registered && ctx) ctx.waitUntil(reportHub(env, me.household.id, url.origin));
+        if (path === "/api/me") return apiMe(env, me);
+        const st = await adminState(env, me);
+        return json({
+          member: me.member,
+          household: me.household,
+          methods_available: availableMethods(env).filter((x) => !(inICloud(env) && (x === "email" || x === "cloudflare_access"))),
+          device: { kind: me.kind },
+          admin: st.admin,
+          admin_reason: st.admin ? null : st.reason,
+          sign_ins: st.ways ? st.ways.accounts : (await waysIn(env, me.member.id)).accounts,
+          has_recovery: st.ways ? st.ways.recovery : await hasRecovery(env, me.member.id),
+        });
       }
       if (path === "/v1/signout" || path === "/api/logout") {
         if (me) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?1").bind(me.tokenHash).run();
@@ -2856,17 +3636,33 @@ export default {
       if (mm && method === "DELETE") return passkeyRemove(env, me, mm[1]);
       if (path === "/v1/recovery" && method === "POST") {
         if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
-        return makeRecovery(env, me);
+        return notOnTv(me) || makeRecovery(env, me);
       }
 
       // Everything below needs a member who has been let in.
       if (me.member.status !== "active") return err(403, "waiting_for_approval", { pending: true });
 
       if (inICloud(env) && path === "/v1/icloud/revoke" && method === "GET") return icloudRevokeList(env);
+      if (path === "/v1/invites" && method === "POST") return createInvite(env, me, request);
+      if (path === "/v1/kids" && method === "POST") return addKid(env, me, request);
+      if (path === "/v1/me/number-off" && method === "POST") return kidNumberOff(env, me);
+      if (path === "/v1/tv/code" && method === "POST") return tvCode(env, me, request);
+      if (path === "/v1/alerts" && method === "GET") return listAlerts(env, me, url);
+      if (path === "/v1/devices" && method === "GET") return listDevices(env, me);
+      mm = path.match(/^\/v1\/devices\/([\w-]+)$/);
+      if (mm && method === "DELETE") return removeDevice(env, me, mm[1]);
+      mm = path.match(/^\/v1\/members\/([\w-]+)\/(number|unlock|keep|restore)$/);
+      if (mm && method === "POST") {
+        if (mm[2] === "number") return newKidNumber(env, me, mm[1], request);
+        if (mm[2] === "unlock") return unlockKid(env, me, mm[1]);
+        if (mm[2] === "keep") return keepMember(env, me, mm[1]);
+        return restoreMember(env, me, mm[1]);
+      }
       if (path === "/v1/household/renew" && method === "POST") return renew(env, me, request, hosted);
       if (path === "/v1/household" && (method === "PATCH" || method === "PUT")) return updateHousehold(env, me, request, hosted);
       if (path === "/v1/export" && method === "GET") {
-        if (!me.member.is_owner) return err(403, "organizer_only", { message: "Only the person who set up the hub can move it." });
+        const no = await needAdmin(env, me);
+        if (no) return no;
         return json(await exportHub(env, me.household.id, true));
       }
       if (path === "/v1/household/moved" && method === "POST") return markMoved(env, me, request);
@@ -2900,6 +3696,12 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    // Parents whose 3 days are up are removed (and the other parents alerted) even if nobody opens the hub.
+    try {
+      await ensureV3(env, env.SERVER_MODE !== "private");
+      const due = (await env.DB.prepare("SELECT DISTINCT household_id FROM members WHERE remove_at IS NOT NULL AND remove_at <= datetime('now') AND status != 'removed'").all()).results;
+      for (const r of due) await finishDueRemovals(env, r.household_id);
+    } catch {}
     // Only the test server has hubs that run out.
     if (env.SERVER_MODE === "private" || !env.SEND) return;
     ctx.waitUntil(expiryCheck(env, env.PUBLIC_ORIGIN || "https://api.oikosly.com"));
